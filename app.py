@@ -1,7 +1,5 @@
 """
 Web panelli Telegram sesli sohbet botu (Railway uyumlu)
-# V2
-
 
 Ortam değişkenleri:
   API_ID, API_HASH   -> https://my.telegram.org
@@ -39,7 +37,7 @@ if os.path.exists(DB_FILE):
 
 ACC = {}      # key -> {"client", "calls"}
 LOGIN = {}    # bekleyen giriş
-STATE = {"playing": None, "file": None}
+STATE = {"playing": None, "file": None, "joined": set()}
 
 
 def save():
@@ -117,7 +115,8 @@ async def state(request):
         accs.append({"key": key, "first": me.first_name or "", "last": me.last_name or "",
                      "username": me.username or "", "bio": bio})
     return {"accounts": accs, "selected": DB.get("selected"),
-            "target": DB.get("target"), "playing": STATE["playing"]}
+            "target": DB.get("target"), "playing": STATE["playing"],
+            "joined": sorted(STATE["joined"])}
 
 
 async def finish_login():
@@ -260,6 +259,7 @@ async def play(request):
                              video_flags=MediaStream.Flags.IGNORE)
     await acc["calls"].play(DB["target"], stream)
     STATE["playing"] = key
+    STATE["joined"].add(key)
     old, STATE["file"] = STATE["file"], path
     if old and old != path and os.path.exists(old):
         os.remove(old)
@@ -274,6 +274,41 @@ async def joinvc(request):
         raise Exception("Önce hedef grubu seç")
     await acc["calls"].play(DB["target"])  # medya vermeden sadece katıl
     STATE["playing"] = key
+    STATE["joined"].add(key)
+
+
+@api
+async def joinall(request):
+    if not ACC:
+        raise Exception("Önce hesap ekle")
+    if not DB.get("target"):
+        raise Exception("Önce hedef grubu seç")
+    ok, fail = [], []
+    for key, a in list(ACC.items()):
+        try:
+            await a["calls"].play(DB["target"])
+            STATE["joined"].add(key)
+            ok.append(key)
+        except Exception as e:
+            fail.append(f"{key}: {type(e).__name__}")
+    if not ok:
+        raise Exception("Hiçbir hesap katılamadı. Hesaplar grupta olmalı. " + ", ".join(fail))
+    if STATE["playing"] not in ACC:
+        STATE["playing"] = ok[0]
+    return {"ok": True, "joined": len(ok), "failed": len(fail)}
+
+
+@api
+async def leaveall(request):
+    t = DB.get("target")
+    for key in list(STATE["joined"]):
+        if key in ACC and t:
+            try:
+                await ACC[key]["calls"].leave_call(t)
+            except Exception:
+                pass
+    STATE["joined"].clear()
+    STATE["playing"] = None
 
 
 @api
@@ -289,6 +324,7 @@ async def ctl(request):
         await pc.resume(t)
     else:
         await pc.leave_call(t)
+        STATE["joined"].discard(key)
         STATE["playing"] = None
 
 
@@ -408,7 +444,7 @@ const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;'
 const IC={play:'<path d="M7 5l12 7-12 7z"/>',pause:'<path d="M8 5v14M16 5v14"/>',stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-6 6.5-6s6.5 2.5 6.5 6M16 4.5a3.5 3.5 0 010 7M18 14c2.2.6 3.5 2.6 3.5 6"/>',target:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',plus:'<path d="M12 5v14M5 12h14"/>',up:'<path d="M12 16V4M7 9l5-5 5 5M4 20h16"/>',back:'<path d="M15 5l-7 7 7 7"/>',trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',check:'<path d="M5 12l5 5 9-10"/>',chev:'<path d="M9 5l7 7-7 7"/>',film:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4-2.5z"/>',music:'<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>'};
 const svg=n=>`<svg class="i" viewBox="0 0 24 24">${IC[n]}</svg>`;
 document.querySelectorAll('svg[data-i]').forEach(e=>{e.setAttribute('viewBox','0 0 24 24');e.innerHTML=IC[e.dataset.i]});
-let S={accounts:[],selected:null,target:null,playing:null},openKey=null,mode='video',step=1;
+let S={accounts:[],selected:null,target:null,playing:null,joined:[]},openKey=null,mode='video',step=1;
 
 function toast(t,ok=true){const e=$('toast');e.textContent=t;e.className='show '+(ok?'':'er');clearTimeout(toast.t);toast.t=setTimeout(()=>e.className='',3800)}
 async function call(url,body,form){
@@ -438,10 +474,12 @@ function render(){
  const L=$('live');L.className='card live'+(on?' on':'');
  L.innerHTML=`<div class="st"><span class="dot"></span>${on?'Sesli sohbette canlı':'Yayın kapalı'}</div>
   <h2>${esc(S.target||'Hedef grup yok')}</h2>
-  <div class="sub">${esc(on?(pl?nm(pl):'Hesap'):(act?nm(act):'Hesap yok'))} ${on?'yayında':'ile bağlanacak'}</div>
+  <div class="sub">${esc(on?(pl?nm(pl):'Hesap'):(act?nm(act):'Hesap yok'))} ${on?'yayında':'ile bağlanacak'}${(S.joined||[]).length>1?' · '+S.joined.length+' hesap seste':''}</div>
   ${on?`<div class="row"><button class="g" onclick="ctl('pause')">${svg('pause')}Duraklat</button><button class="g" onclick="ctl('resume')">${svg('play')}Devam et</button></div>
    <button class="r" onclick="ctl('stop')">${svg('stop')}Bitir ve çık</button>`
-  :`<button class="g" onclick="joinvc()">${svg('mic')}Sadece sesli sohbete katıl</button>`}`;
+  :`<button class="g" onclick="joinvc()">${svg('mic')}Sadece sesli sohbete katıl</button>`}
+  ${S.accounts.length>1?`<button onclick="joinall()">${svg('users')}Tüm hesapları sesli sohbete sok</button>`:''}
+  ${(S.joined||[]).length>1?`<button class="r" onclick="leaveall()">${svg('stop')}Tüm hesapları çıkar</button>`:''}`;
  renderAccs()}
 
 function renderAccs(){
@@ -497,6 +535,8 @@ function play(){
   if(x.status>=400||d.error)toast(d.error||'Bir hata oluştu',false);else{toast('Oynatılıyor');load()}};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
+async function joinall(){const d=await call('/api/joinall',{});if(d){toast(d.joined+' hesap sesli sohbete girdi'+(d.failed?', '+d.failed+' hesap girilemedi':''),!d.failed);load()}}
+async function leaveall(){if(await call('/api/leaveall',{})){toast('Tüm hesaplar çıktı');load()}}
 async function joinvc(){if(await call('/api/join',{})){toast('Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast({pause:'Duraklatıldı',resume:'Devam ediyor',stop:'Yayın bitti'}[a]);load()}}
 setStep(1);load();
@@ -532,6 +572,8 @@ app.add_routes([
     web.post("/api/target", target),
     web.post("/api/play", play),
     web.post("/api/join", joinvc),
+    web.post("/api/joinall", joinall),
+    web.post("/api/leaveall", leaveall),
     web.post("/api/ctl", ctl),
 ])
 
