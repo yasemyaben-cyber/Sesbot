@@ -1,5 +1,7 @@
 """
 Web panelli Telegram sesli sohbet botu (Railway uyumlu)
+# V2
+
 
 Ortam değişkenleri:
   API_ID, API_HASH   -> https://my.telegram.org
