@@ -106,6 +106,11 @@ def current():
 
 QUALITY = {"720": VideoQuality.HD_720p, "480": VideoQuality.SD_480p,
            "360": VideoQuality.SD_360p}
+try:  # çok hafif: 240p, 15 fps (kütüphane sürümü desteklemezse 360p'ye düşer)
+    from pytgcalls.types import VideoParameters
+    QUALITY["240"] = VideoParameters(width=426, height=240, frame_rate=15)
+except Exception:
+    QUALITY["240"] = VideoQuality.SD_360p
 
 
 def pick_quality(quality, n_accounts):
@@ -117,12 +122,19 @@ def pick_quality(quality, n_accounts):
     return QUALITY["480"] if n_accounts <= 3 else QUALITY["360"]
 
 
-def make_stream(path, mode, quality="auto", n_accounts=1):
-    if mode == "video":
-        return MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                           video_parameters=pick_quality(quality, n_accounts))
-    return MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                       video_flags=MediaStream.Flags.IGNORE)
+def make_stream(path, mode, quality="auto", n_accounts=1, with_video=True):
+    if mode == "video" and with_video:
+        kw = dict(audio_parameters=AudioQuality.HIGH,
+                  video_parameters=pick_quality(quality, n_accounts))
+    else:
+        kw = dict(audio_parameters=AudioQuality.HIGH,
+                  video_flags=MediaStream.Flags.IGNORE)
+    if n_accounts > 1:
+        try:  # çok hesapta her ffmpeg tek iş parçacığı kullansın (CPU çakışmasını azaltır)
+            return MediaStream(path, ffmpeg_parameters="-threads 1", **kw)
+        except TypeError:
+            pass  # kütüphane sürümü bu parametreyi desteklemiyor
+    return MediaStream(path, **kw)
 
 
 async def ensure_member(key, acc):
@@ -152,17 +164,20 @@ async def ensure_member(key, acc):
                 raise Exception(f"Telegram sınırı: {e.value} sn beklemek gerekiyor")
 
 
-async def bring(targets, path=None, mode="video", quality="auto"):
+async def bring(targets, path=None, mode="video", quality="auto", video_limit=0):
     """Hesapları sesli sohbete sokar (path verilirse medya da oynatır).
     Dönen: (başarılı anahtarlar, {anahtar: hata})"""
     ok, errors = [], {}
 
-    async def one(key, acc):
+    n_video = len(targets) if not video_limit else min(video_limit, len(targets))
+
+    async def one(key, acc, idx):
         try:
             await ensure_member(key, acc)
             if path:
-                coro = acc["calls"].play(DB["target"],
-                                         make_stream(path, mode, quality, len(targets)))
+                with_video = (not video_limit) or idx < video_limit
+                coro = acc["calls"].play(
+                    DB["target"], make_stream(path, mode, quality, n_video, with_video))
             else:
                 coro = acc["calls"].play(DB["target"])
             await asyncio.wait_for(coro, 90)
@@ -177,7 +192,7 @@ async def bring(targets, path=None, mode="video", quality="auto"):
     for i, (k, a) in enumerate(targets):
         if i:
             await asyncio.sleep(STAGGER)  # her hesap bir öncekinden STAGGER sn sonra başlar
-        tasks.append(asyncio.create_task(one(k, a)))
+        tasks.append(asyncio.create_task(one(k, a, i)))
     await asyncio.gather(*tasks)
     return ok, errors
 
@@ -358,7 +373,7 @@ async def play(request):
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
     reader = await request.multipart()
-    mode, path, use_all, quality = "video", None, False, "auto"
+    mode, path, use_all, quality, video_limit = "video", None, False, "auto", 0
     while True:
         part = await reader.next()
         if part is None:
@@ -367,6 +382,9 @@ async def play(request):
             mode = await part.text()
         elif part.name == "quality":
             quality = await part.text()
+        elif part.name == "vlimit":
+            v = re.sub(r"\D", "", await part.text())
+            video_limit = int(v) if v else 0
         elif part.name == "all":
             use_all = (await part.text()) == "1"
         elif part.name == "file" and part.filename:
@@ -377,7 +395,7 @@ async def play(request):
     if not path:
         raise Exception("Dosya seçilmedi")
     targets = list(ACC.items()) if use_all else [(key, acc)]
-    ok, errors = await bring(targets, path, mode, quality)
+    ok, errors = await bring(targets, path, mode, quality, video_limit)
     if not ok:
         first = next(iter(errors.values()), "bilinmeyen hata")
         raise Exception(f"Hiçbir hesap başlayamadı. {first}")
@@ -485,6 +503,40 @@ async def sendall(request):
     return {"ok": True, "sent": sent, "failed": failed}
 
 
+def _read(p):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+async def stats(request):  # @api kullanmaz: sık sorgulanır
+    cpus = os.cpu_count() or 1
+    cm = _read("/sys/fs/cgroup/cpu.max").split()
+    if len(cm) == 2 and cm[0] != "max":
+        try:
+            cpus = round(int(cm[0]) / int(cm[1]), 2)  # konteynerin gerçek CPU limiti
+        except Exception:
+            pass
+    throttled = 0
+    for line in _read("/sys/fs/cgroup/cpu.stat").splitlines():
+        if line.startswith("nr_throttled"):
+            throttled = int(line.split()[1])
+    ff = 0
+    try:
+        for pid in os.listdir("/proc"):
+            if pid.isdigit() and _read(f"/proc/{pid}/comm") == "ffmpeg":
+                ff += 1
+    except Exception:
+        pass
+    try:
+        load = round(os.getloadavg()[0], 2)
+    except Exception:
+        load = None
+    return web.json_response({"cpus": cpus, "load": load, "ffmpeg": ff, "throttled": throttled})
+
+
 @api
 async def logs(request):
     return {"logs": list(LOG)}
@@ -569,7 +621,10 @@ nav a.act{color:var(--ac);font-weight:600;background:color-mix(in srgb,var(--ac)
   <label class="drop" id="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()"><svg class="i" data-i="up"></svg><span id="dtxt">Dosya seç veya buraya sürükle</span><b id="fname"></b></label>
   <label class="f">Video kalitesi (donma olursa düşür)</label>
   <select id="qual" style="width:100%;padding:13px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--s2);color:var(--tx);font:inherit;margin:4px 0">
-   <option value="auto">Otomatik (hesap sayısına göre)</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p (en hafif)</option></select>
+   <option value="auto">Otomatik (hesap sayısına göre)</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option><option value="240">240p 15fps (en hafif)</option></select>
+  <label class="f">Videoyu açacak hesap sayısı (0 = hepsi, kalanlar sadece ses)</label>
+  <input id="vlim" type="number" min="0" value="0" inputmode="numeric">
+  <div class="hint" id="stats"></div>
   <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
   <button class="big" onclick="play(true)"><svg class="i" data-i="users"></svg>Tüm hesaplarla oynat</button>
   <button class="big g" onclick="play(false)"><svg class="i" data-i="play"></svg>Sadece aktif hesapla oynat</button>
@@ -705,7 +760,7 @@ const dz=$('drop');
 dz.addEventListener('drop',ev=>{ev.preventDefault();if(ev.dataTransfer.files.length){$('file').files=ev.dataTransfer.files;fileSel()}});
 function play(all){
  const f=$('file').files[0];if(!f)return toast('Önce bir dosya seç',false);
- const fd=new FormData();fd.append('mode',mode);fd.append('all',all?'1':'0');fd.append('quality',$('qual').value);fd.append('file',f);
+ const fd=new FormData();fd.append('mode',mode);fd.append('all',all?'1':'0');fd.append('quality',$('qual').value);fd.append('vlimit',$('vlim').value||'0');fd.append('file',f);
  const x=new XMLHttpRequest();x.open('POST','/api/play');$('bar').style.display='block';
  x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Hesaplar sesli sohbete bağlanıyor...'}};
  x.onload=()=>{$('bar').style.display='none';$('pt').textContent='';let d={};try{d=JSON.parse(x.responseText)}catch(e){}
@@ -726,7 +781,9 @@ async function joinall(){const d=await call('/api/joinall',{});if(d){toast(d.joi
 async function leaveall(){if(await call('/api/leaveall',{})){toast('Tüm hesaplar çıktı');load()}}
 async function joinvc(){if(await call('/api/join',{})){toast('Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast({pause:'Duraklatıldı',resume:'Devam ediyor',stop:'Yayın bitti'}[a]);load()}}
-setStep(1);load();
+async function loadStats(){try{const r=await fetch('/api/stats');const d=await r.json();
+ $('stats').textContent='Sunucu: '+d.cpus+' çekirdek · yük '+d.load+' · ffmpeg '+d.ffmpeg+' · CPU kısılma sayısı '+d.throttled}catch(e){}}
+setStep(1);load();loadStats();setInterval(loadStats,5000);
 </script></body></html>
 """
 
@@ -764,6 +821,7 @@ app.add_routes([
     web.post("/api/ctl", ctl),
     web.post("/api/sendall", sendall),
     web.get("/api/logs", logs),
+    web.get("/api/stats", stats),
 ])
 
 if __name__ == "__main__":
