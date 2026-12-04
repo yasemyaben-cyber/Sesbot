@@ -12,6 +12,7 @@ import base64
 import hmac
 import json
 import os
+import random
 import re
 import time
 from collections import deque
@@ -430,6 +431,41 @@ async def ctl(request):
 
 
 @api
+async def sendall(request):
+    text = ((await request.json()).get("text") or "").strip()
+    if not text:
+        raise Exception("Mesaj boş")
+    if len(text) > 4096:
+        raise Exception("Mesaj en fazla 4096 karakter olabilir")
+    if not ACC:
+        raise Exception("Önce hesap ekle")
+    if not DB.get("target"):
+        raise Exception("Önce hedef grubu seç")
+    sent, failed = 0, 0
+    items = list(ACC.items())
+    for i, (key, a) in enumerate(items):
+        try:
+            await ensure_member(key, a)
+            try:
+                await a["client"].send_message(DB["target"], text)
+            except FloodWait as e:
+                if e.value > 20:
+                    raise Exception(f"Telegram sınırı: {e.value} sn beklemek gerekiyor")
+                await asyncio.sleep(e.value + 1)
+                await a["client"].send_message(DB["target"], text)
+            sent += 1
+            log_event(key, True, "Mesaj gönderildi")
+        except Exception as e:
+            failed += 1
+            log_event(key, False, f"Mesaj gönderilemedi — {type(e).__name__}: {e}"[:200])
+        if i < len(items) - 1:
+            await asyncio.sleep(random.uniform(2, 5))  # hesaplar arası bekleme
+    if not sent:
+        raise Exception("Hiçbir hesap mesaj gönderemedi (Grup sekmesindeki kayıtlara bak)")
+    return {"ok": True, "sent": sent, "failed": failed}
+
+
+@api
 async def logs(request):
     return {"logs": list(LOG)}
 
@@ -526,6 +562,11 @@ nav a.act{color:var(--ac);font-weight:600;background:color-mix(in srgb,var(--ac)
   <input id="chat" placeholder="Grup ID, @kullanıcıadı veya davet linki">
   <button onclick="setTarget()">Hedefi kaydet</button>
   <div class="hint" style="margin-top:12px">Aktif hesap grupta olmalı. Diğer hesapların otomatik katılabilmesi için davet linki veya @kullanıcıadı gir. Grupta sesli sohbet açık olmalı.</div>
+ </div>
+ <div class="card"><h2>Tüm hesaplardan mesaj</h2>
+  <div class="hint">Mesaj hedef gruba hesaplar sırayla, aralarında 2-5 sn bekleyerek gönderilir.</div>
+  <input id="msg" placeholder="Mesaj metni">
+  <button onclick="sendAll()"><svg class="i" data-i="users"></svg>Tüm hesaplardan gönder</button>
  </div>
  <div class="card"><h2>Katılım kayıtları</h2>
   <div class="hint">Otomatik katılan ve katılamayan hesaplar (en yeni üstte).</div>
@@ -651,6 +692,11 @@ function play(all){
   load();if(d.failed)loadLogs()};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
+async function sendAll(){const t=$('msg').value.trim();if(!t)return toast('Mesaj yaz',false);
+ if(!confirm('Mesaj '+S.accounts.length+' hesaptan gruba gönderilsin mi?'))return;
+ toast('Gönderiliyor, hesaplar sırayla çalışıyor...');
+ const d=await call('/api/sendall',{text:t});
+ if(d){toast(d.sent+' hesap gönderdi'+(d.failed?', '+d.failed+' hesap gönderemedi':''),!d.failed);if(!d.failed)$('msg').value='';loadLogs()}}
 async function loadLogs(){const d=await call('/api/logs');if(!d)return;
  $('logs').innerHTML=d.logs.length?d.logs.slice().reverse().map(l=>`<div class="hint" style="color:var(${l.ok?'--ok':'--er'});margin:6px 0">${esc(l.t)} · <b>${esc(l.acc)}</b> — ${esc(l.msg)}</div>`).join(''):'<div class="hint">Henüz kayıt yok</div>'}
 async function joinall(){const d=await call('/api/joinall',{});if(d){toast(d.joined+' hesap sesli sohbete girdi'+(d.failed?', '+d.failed+' hesap girilemedi':''),!d.failed);load()}}
@@ -693,6 +739,7 @@ app.add_routes([
     web.post("/api/joinall", joinall),
     web.post("/api/leaveall", leaveall),
     web.post("/api/ctl", ctl),
+    web.post("/api/sendall", sendall),
     web.get("/api/logs", logs),
 ])
 
