@@ -28,6 +28,7 @@ API_HASH = os.environ["API_HASH"]
 PASSWORD = os.environ["PANEL_PASSWORD"]
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", 8080))
+STAGGER = float(os.environ.get("STAGGER_SEC", 2))  # hesaplar arası başlatma aralığı (sn)
 
 MEDIA = os.path.join(DATA_DIR, "media")
 DB_FILE = os.path.join(DATA_DIR, "db.json")
@@ -155,26 +156,29 @@ async def bring(targets, path=None, mode="video", quality="auto"):
     """Hesapları sesli sohbete sokar (path verilirse medya da oynatır).
     Dönen: (başarılı anahtarlar, {anahtar: hata})"""
     ok, errors = [], {}
-    sem = asyncio.Semaphore(2)  # aynı anda en fazla 2 hesap başlasın (CPU/flood yükü)
 
     async def one(key, acc):
-        async with sem:
-            try:
-                await ensure_member(key, acc)
-                if path:
-                    coro = acc["calls"].play(DB["target"],
-                                             make_stream(path, mode, quality, len(targets)))
-                else:
-                    coro = acc["calls"].play(DB["target"])
-                await asyncio.wait_for(coro, 90)
-                STATE["joined"].add(key)
-                ok.append(key)
-            except Exception as e:
-                msg = f"{type(e).__name__}: {e}"[:200]
-                errors[key] = msg
-                log_event(key, False, "Katılamadı — " + msg)
+        try:
+            await ensure_member(key, acc)
+            if path:
+                coro = acc["calls"].play(DB["target"],
+                                         make_stream(path, mode, quality, len(targets)))
+            else:
+                coro = acc["calls"].play(DB["target"])
+            await asyncio.wait_for(coro, 90)
+            STATE["joined"].add(key)
+            ok.append(key)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"[:200]
+            errors[key] = msg
+            log_event(key, False, "Katılamadı — " + msg)
 
-    await asyncio.gather(*(one(k, a) for k, a in targets))
+    tasks = []
+    for i, (k, a) in enumerate(targets):
+        if i:
+            await asyncio.sleep(STAGGER)  # her hesap bir öncekinden STAGGER sn sonra başlar
+        tasks.append(asyncio.create_task(one(k, a)))
+    await asyncio.gather(*tasks)
     return ok, errors
 
 
