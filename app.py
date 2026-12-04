@@ -103,10 +103,23 @@ def current():
     return None, None
 
 
-def make_stream(path, mode):
+QUALITY = {"720": VideoQuality.HD_720p, "480": VideoQuality.SD_480p,
+           "360": VideoQuality.SD_360p}
+
+
+def pick_quality(quality, n_accounts):
+    """'auto' ise hesap sayısına göre kaliteyi düşürür (her hesap ayrı ffmpeg açar)."""
+    if quality in QUALITY:
+        return QUALITY[quality]
+    if n_accounts <= 1:
+        return QUALITY["720"]
+    return QUALITY["480"] if n_accounts <= 3 else QUALITY["360"]
+
+
+def make_stream(path, mode, quality="auto", n_accounts=1):
     if mode == "video":
         return MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                           video_parameters=VideoQuality.HD_720p)
+                           video_parameters=pick_quality(quality, n_accounts))
     return MediaStream(path, audio_parameters=AudioQuality.HIGH,
                        video_flags=MediaStream.Flags.IGNORE)
 
@@ -138,18 +151,19 @@ async def ensure_member(key, acc):
                 raise Exception(f"Telegram sınırı: {e.value} sn beklemek gerekiyor")
 
 
-async def bring(targets, path=None, mode="video"):
+async def bring(targets, path=None, mode="video", quality="auto"):
     """Hesapları sesli sohbete sokar (path verilirse medya da oynatır).
     Dönen: (başarılı anahtarlar, {anahtar: hata})"""
     ok, errors = [], {}
-    sem = asyncio.Semaphore(3)  # aynı anda en fazla 3 hesap (ffmpeg/flood yükü)
+    sem = asyncio.Semaphore(2)  # aynı anda en fazla 2 hesap başlasın (CPU/flood yükü)
 
     async def one(key, acc):
         async with sem:
             try:
                 await ensure_member(key, acc)
                 if path:
-                    coro = acc["calls"].play(DB["target"], make_stream(path, mode))
+                    coro = acc["calls"].play(DB["target"],
+                                             make_stream(path, mode, quality, len(targets)))
                 else:
                     coro = acc["calls"].play(DB["target"])
                 await asyncio.wait_for(coro, 90)
@@ -340,13 +354,15 @@ async def play(request):
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
     reader = await request.multipart()
-    mode, path, use_all = "video", None, False
+    mode, path, use_all, quality = "video", None, False, "auto"
     while True:
         part = await reader.next()
         if part is None:
             break
         if part.name == "mode":
             mode = await part.text()
+        elif part.name == "quality":
+            quality = await part.text()
         elif part.name == "all":
             use_all = (await part.text()) == "1"
         elif part.name == "file" and part.filename:
@@ -357,7 +373,7 @@ async def play(request):
     if not path:
         raise Exception("Dosya seçilmedi")
     targets = list(ACC.items()) if use_all else [(key, acc)]
-    ok, errors = await bring(targets, path, mode)
+    ok, errors = await bring(targets, path, mode, quality)
     if not ok:
         first = next(iter(errors.values()), "bilinmeyen hata")
         raise Exception(f"Hiçbir hesap başlayamadı. {first}")
@@ -547,6 +563,9 @@ nav a.act{color:var(--ac);font-weight:600;background:color-mix(in srgb,var(--ac)
   <div class="hint">Videoyu ya da sadece sesini gruptaki sesli sohbete aktar.</div>
   <div class="seg"><button id="m-video" class="sel" onclick="setMode('video')"><svg class="i" data-i="film"></svg>Video</button><button id="m-audio" onclick="setMode('audio')"><svg class="i" data-i="music"></svg>Sadece ses</button></div>
   <label class="drop" id="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()"><svg class="i" data-i="up"></svg><span id="dtxt">Dosya seç veya buraya sürükle</span><b id="fname"></b></label>
+  <label class="f">Video kalitesi (donma olursa düşür)</label>
+  <select id="qual" style="width:100%;padding:13px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--s2);color:var(--tx);font:inherit;margin:4px 0">
+   <option value="auto">Otomatik (hesap sayısına göre)</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p (en hafif)</option></select>
   <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
   <button class="big" onclick="play(true)"><svg class="i" data-i="users"></svg>Tüm hesaplarla oynat</button>
   <button class="big g" onclick="play(false)"><svg class="i" data-i="play"></svg>Sadece aktif hesapla oynat</button>
@@ -682,7 +701,7 @@ const dz=$('drop');
 dz.addEventListener('drop',ev=>{ev.preventDefault();if(ev.dataTransfer.files.length){$('file').files=ev.dataTransfer.files;fileSel()}});
 function play(all){
  const f=$('file').files[0];if(!f)return toast('Önce bir dosya seç',false);
- const fd=new FormData();fd.append('mode',mode);fd.append('all',all?'1':'0');fd.append('file',f);
+ const fd=new FormData();fd.append('mode',mode);fd.append('all',all?'1':'0');fd.append('quality',$('qual').value);fd.append('file',f);
  const x=new XMLHttpRequest();x.open('POST','/api/play');$('bar').style.display='block';
  x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Hesaplar sesli sohbete bağlanıyor...'}};
  x.onload=()=>{$('bar').style.display='none';$('pt').textContent='';let d={};try{d=JSON.parse(x.responseText)}catch(e){}
