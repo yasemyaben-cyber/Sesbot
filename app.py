@@ -264,6 +264,17 @@ async def play(request):
 
 
 @api
+async def joinvc(request):
+    key, acc = current()
+    if not acc:
+        raise Exception("Önce hesap ekle")
+    if not DB.get("target"):
+        raise Exception("Önce hedef grubu seç")
+    await acc["calls"].play(DB["target"])  # medya vermeden sadece katıl
+    STATE["playing"] = key
+
+
+@api
 async def ctl(request):
     action = (await request.json())["action"]
     key = STATE["playing"]
@@ -280,76 +291,169 @@ async def ctl(request):
 
 
 HTML = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sesli Panel</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1115"><title>Sesli Panel</title>
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--tx:#1a1a1a;--mu:#666;--ac:#2a7de1;--bd:#ddd}
-@media(prefers-color-scheme:dark){:root{--bg:#111;--card:#1c1c1e;--tx:#eee;--mu:#999;--bd:#333}}
-body{margin:0;padding:12px;background:var(--bg);color:var(--tx);font:15px system-ui,sans-serif}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:12px}
-h2{margin:0 0 8px;font-size:17px}input,select,button{font:inherit;padding:9px;border-radius:8px;
-border:1px solid var(--bd);background:var(--bg);color:var(--tx);width:100%;box-sizing:border-box;margin:3px 0}
-button{background:var(--ac);color:#fff;border:0;cursor:pointer}button.g{background:#888}button.r{background:#d33}
-.row{display:flex;gap:6px}.row>*{flex:1}small{color:var(--mu)}#msg{position:sticky;top:0;z-index:5}
-.ok{background:#2a9d4a;color:#fff;padding:8px;border-radius:8px;margin-bottom:8px}
-.er{background:#d33;color:#fff;padding:8px;border-radius:8px;margin-bottom:8px}
+:root{--bg:#f3f4f8;--card:#fff;--tx:#14161a;--mu:#6b7280;--ac:#4f7cff;--ac2:#7b5cff;--bd:#e4e6ec;--in:#f3f4f8;--ok:#1f9d55;--er:#d93a3a}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--tx:#eceef2;--mu:#8b93a1;--bd:#262a33;--in:#0f1115}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,sans-serif;padding-bottom:90px}
+header{padding:14px 14px 6px;padding-top:max(14px,env(safe-area-inset-top))}
+h1{margin:0 0 8px;font-size:20px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{background:var(--card);border:1px solid var(--bd);border-radius:20px;padding:4px 10px;font-size:12px;color:var(--mu)}
+.chip b{color:var(--tx);font-weight:600}.on{color:var(--ok)!important}
+main{padding:8px 14px}.tab{display:none}.tab.act{display:block}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:14px;margin-bottom:12px}
+.card h2{margin:0 0 10px;font-size:16px}.hint{color:var(--mu);font-size:13px;margin:6px 0}
+input,select{width:100%;padding:12px;border-radius:12px;border:1px solid var(--bd);background:var(--in);color:var(--tx);font:inherit;margin:4px 0}
+label.f{display:block;color:var(--mu);font-size:12px;margin-top:8px}
+button{font:inherit;border:0;border-radius:12px;padding:12px 14px;cursor:pointer;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;width:100%;margin:4px 0;font-weight:600}
+button.g{background:var(--in);color:var(--tx);border:1px solid var(--bd)}button.r{background:var(--er)}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.seg{display:flex;background:var(--in);border:1px solid var(--bd);border-radius:12px;padding:3px;margin:6px 0}
+.seg button{background:none;color:var(--mu);margin:0;padding:9px}.seg button.sel{background:var(--card);color:var(--tx);box-shadow:0 1px 3px #0002}
+.drop{display:block;border:2px dashed var(--bd);border-radius:14px;padding:22px;text-align:center;color:var(--mu);cursor:pointer;margin:6px 0}
+.drop input{display:none}.drop b{display:block;color:var(--tx);margin-top:4px;word-break:break-all}
+.bar{height:6px;background:var(--in);border-radius:6px;overflow:hidden;margin-top:8px;display:none}.bar i{display:block;height:100%;width:0;background:var(--ac)}
+.acc{display:flex;align-items:center;gap:12px;padding:12px;cursor:pointer}
+.av{width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex:none}
+.acc .n{font-weight:600}.acc .s{font-size:13px;color:var(--mu)}.badge{margin-left:auto;font-size:11px;background:var(--ok);color:#fff;padding:3px 8px;border-radius:10px}
+.empty{text-align:center;color:var(--mu);padding:30px 10px}
+.steps{display:flex;gap:6px;margin-bottom:10px}.steps i{flex:1;height:4px;border-radius:4px;background:var(--bd)}.steps i.d{background:var(--ac)}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--bd);padding-bottom:env(safe-area-inset-bottom)}
+nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;cursor:pointer}nav a span{display:block;font-size:20px}nav a.act{color:var(--ac);font-weight:700}
+#toast{position:fixed;left:14px;right:14px;top:14px;padding:12px;border-radius:12px;color:#fff;z-index:20;display:none;text-align:center}
+#toast.show{display:block}#toast.ok{background:var(--ok)}#toast.er{background:var(--er)}
+#top{position:fixed;top:0;left:0;height:3px;width:0;background:var(--ac);z-index:30;transition:width .3s}body.busy #top{width:70%}
 </style></head><body>
-<div id="msg"></div>
-<div class="card"><h2>🎬 Oynat</h2>
-<small id="info"></small>
-<select id="mode"><option value="video">Video (görüntü + ses)</option><option value="audio">Sadece ses</option></select>
-<input type="file" id="file" accept="video/*,audio/*">
-<button onclick="play()">▶️ Sesli sohbette oynat</button>
-<div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button>
-<button class="g" onclick="ctl('resume')">▶️ Devam</button><button class="r" onclick="ctl('stop')">⏹ Bitir</button></div></div>
+<div id="top"></div><div id="toast"></div>
+<header><h1>🎧 Sesli Panel</h1><div class="chips" id="chips"></div></header>
+<main>
 
-<div class="card"><h2>🎯 Hedef grup</h2>
-<input id="chat" placeholder="Grup ID, @kullanıcıadı veya davet linki">
-<button onclick="setTarget()">Kaydet</button></div>
+<section class="tab act" id="t-play">
+ <div class="card"><h2>🎬 Oynat</h2>
+  <div class="seg"><button id="m-video" class="sel" onclick="setMode('video')">🎞 Video</button><button id="m-audio" onclick="setMode('audio')">🎵 Sadece ses</button></div>
+  <label class="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()">📁 Dosya seç<b id="fname"></b></label>
+  <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
+  <button onclick="play()">▶️ Sesli sohbette oynat</button>
+ </div>
+ <div class="card"><h2>🎛 Kontrol</h2>
+  <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
+  <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
+  <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık</button>
+ </div>
+</section>
 
-<div class="card"><h2>➕ Hesap ekle</h2>
-<input id="phone" placeholder="+905551234567"><button onclick="lp()">Kod gönder</button>
-<input id="code" placeholder="Telegram kodu"><button onclick="lc()">Kodu onayla</button>
-<input id="pw" type="password" placeholder="2 adımlı şifre (varsa)"><button onclick="lw()">Şifreyi onayla</button></div>
+<section class="tab" id="t-acc"><div id="accs"></div></section>
 
-<div id="accs"></div>
+<section class="tab" id="t-grp">
+ <div class="card"><h2>🎯 Hedef grup</h2>
+  <div class="hint">Şu anki: <b id="curT">seçilmedi</b></div>
+  <input id="chat" placeholder="Grup ID, @kullanıcıadı veya davet linki">
+  <button onclick="setTarget()">Kaydet</button>
+  <div class="hint">Aktif hesap grupta olmalı. Davet linki verirsen hesap kendisi katılır. Sesli sohbet açık olmalı.</div>
+ </div>
+</section>
+
+<section class="tab" id="t-add">
+ <div class="card"><h2>➕ Hesap ekle</h2>
+  <div class="steps"><i id="s1"></i><i id="s2"></i><i id="s3"></i></div>
+  <div id="p1"><label class="f">Telefon numarası</label><input id="phone" type="tel" placeholder="+905551234567"><button onclick="lp()">Kod gönder</button></div>
+  <div id="p2" style="display:none"><label class="f">Telegram'a gelen kod</label><input id="code" inputmode="numeric" placeholder="12345"><button onclick="lc()">Onayla</button></div>
+  <div id="p3" style="display:none"><label class="f">İki adımlı doğrulama şifresi</label><input id="pw" type="password"><button onclick="lw()">Onayla</button></div>
+ </div>
+</section>
+</main>
+
+<nav>
+ <a class="act" id="n-play" onclick="tab('play')"><span>🎬</span>Oynat</a>
+ <a id="n-acc" onclick="tab('acc')"><span>👥</span>Hesaplar</a>
+ <a id="n-grp" onclick="tab('grp')"><span>🎯</span>Grup</a>
+ <a id="n-add" onclick="tab('add')"><span>➕</span>Ekle</a>
+</nav>
+
 <script>
 const $=id=>document.getElementById(id);
-const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-function say(t,ok=true){$('msg').innerHTML=`<div class="${ok?'ok':'er'}">${esc(t)}</div>`;setTimeout(()=>$('msg').innerHTML='',5000)}
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let S={accounts:[],selected:null,target:null,playing:null},openKey=null,mode='video',step=1;
+
+function toast(t,ok=true){const e=$('toast');e.textContent=t;e.className='show '+(ok?'ok':'er');clearTimeout(toast.t);toast.t=setTimeout(()=>e.className='',4000)}
 async function call(url,body,form){
- try{const r=await fetch(url,{method:body||form?'POST':'GET',
-  headers:form?{}:{'Content-Type':'application/json'},body:form||(body?JSON.stringify(body):undefined)});
-  const d=await r.json();if(d.error){say(d.error,false);return null}return d}
- catch(e){say(e.message,false);return null}}
-async function load(){
- const d=await call('/api/state');if(!d)return;
- $('info').textContent='Hedef: '+(d.target||'seçilmedi')+' • Çalan hesap: '+(d.playing||'-');
- $('accs').innerHTML=d.accounts.map(a=>`<div class="card"><h2>${a.key===d.selected?'✅ ':'👤 '}${esc(a.first+' '+a.last)}</h2>
- <small>@${esc(a.username||'-')} • ${esc(a.key)}</small>
- <input id="f${a.key}" value="${esc(a.first)}" placeholder="Ad">
- <input id="l${a.key}" value="${esc(a.last)}" placeholder="Soyad">
- <input id="b${a.key}" value="${esc(a.bio)}" placeholder="Biyografi">
- <button onclick="sv('${a.key}')">💾 Kaydet</button>
- <input type="file" id="p${a.key}" accept="image/*"><button onclick="ph('${a.key}')">🖼 Fotoğrafı değiştir</button>
- <input id="j${a.key}" placeholder="Katılacağı grup linki"><button onclick="jn('${a.key}')">➕ Gruba katıl</button>
- <div class="row"><button class="g" onclick="se('${a.key}')">✅ Aktif yap</button><button class="r" onclick="dl('${a.key}')">🗑 Sil</button></div></div>`).join('')}
-async function sv(k){if(await call('/api/account/'+k+'/profile',{first:$('f'+k).value,last:$('l'+k).value,bio:$('b'+k).value})){say('Kaydedildi');load()}}
-async function ph(k){const f=$('p'+k).files[0];if(!f)return say('Fotoğraf seç',false);const fd=new FormData();fd.append('file',f);
- if(await call('/api/account/'+k+'/photo',null,fd))say('Fotoğraf güncellendi')}
-async function jn(k){if(await call('/api/account/'+k+'/join',{link:$('j'+k).value}))say('Katıldı')}
-async function se(k){if(await call('/api/select',{key:k})){say('Aktif hesap değişti');load()}}
-async function dl(k){if(confirm('Hesap panelden silinsin mi?')&&await call('/api/account/'+k+'/delete',{})){load()}}
-async function setTarget(){const d=await call('/api/target',{chat:$('chat').value});if(d){say('Hedef: '+d.title);load()}}
-async function lp(){if(await call('/api/login/phone',{phone:$('phone').value}))say('Kod gönderildi')}
-async function lc(){const d=await call('/api/login/code',{code:$('code').value});
- if(d){if(d.need_password)say('Şifre gerekli, aşağıya yaz');else{say('Hesap eklendi');load()}}}
-async function lw(){if(await call('/api/login/password',{password:$('pw').value})){say('Hesap eklendi');load()}}
-async function play(){const f=$('file').files[0];if(!f)return say('Dosya seç',false);
- const fd=new FormData();fd.append('mode',$('mode').value);fd.append('file',f);say('Yükleniyor...');
- if(await call('/api/play',null,fd)){say('▶️ Oynatılıyor');load()}}
-async function ctl(a){if(await call('/api/ctl',{action:a}))say('Tamam')}
-load();
-</script></body></html>"""
+ document.body.classList.add('busy');
+ try{const r=await fetch(url,{method:body||form?'POST':'GET',headers:form?{}:{'Content-Type':'application/json'},body:form||(body?JSON.stringify(body):undefined)});
+  const d=await r.json();if(d.error){toast(d.error,false);return null}return d}
+ catch(e){toast(e.message,false);return null}
+ finally{document.body.classList.remove('busy')}}
+
+function tab(n){
+ document.querySelectorAll('.tab').forEach(e=>e.classList.remove('act'));
+ document.querySelectorAll('nav a').forEach(e=>e.classList.remove('act'));
+ $('t-'+n).classList.add('act');$('n-'+n).classList.add('act');
+ if(n==='acc'){openKey=null;renderAccs()}window.scrollTo(0,0)}
+
+const nm=a=>((a.first+' '+a.last).trim()||a.username||a.key);
+function render(){
+ const act=S.accounts.find(a=>a.key===S.selected);
+ $('chips').innerHTML=`<span class="chip">🎯 <b>${esc(S.target||'seçilmedi')}</b></span>
+ <span class="chip">👤 <b>${esc(act?nm(act):'hesap yok')}</b></span>
+ <span class="chip ${S.playing?'on':''}">${S.playing?'🟢 Sesli sohbette':'⚪ Boşta'}</span>`;
+ $('curT').textContent=S.target||'seçilmedi';
+ renderAccs()}
+
+function renderAccs(){
+ const el=$('accs');
+ if(!S.accounts.length){el.innerHTML=`<div class="card empty">Henüz hesap yok.<button style="margin-top:12px" onclick="tab('add')">➕ Hesap ekle</button></div>`;return}
+ if(openKey){
+  const a=S.accounts.find(x=>x.key===openKey);if(!a){openKey=null;return renderAccs()}
+  el.innerHTML=`<button class="g" onclick="openKey=null;renderAccs()">⬅️ Hesaplar</button>
+  <div class="card"><div class="acc" style="padding:0 0 10px;cursor:default"><div class="av">${esc(nm(a)[0]||'?').toUpperCase()}</div>
+   <div><div class="n">${esc(nm(a))}</div><div class="s">@${esc(a.username||'-')} • ${esc(a.key)}</div></div>
+   ${a.key===S.selected?'<span class="badge">Aktif</span>':''}</div>
+   ${a.key!==S.selected?`<button onclick="se('${a.key}')">✅ Aktif hesap yap</button>`:''}</div>
+  <div class="card"><h2>✏️ Profil</h2>
+   <label class="f">Ad</label><input id="ef" value="${esc(a.first)}">
+   <label class="f">Soyad</label><input id="el" value="${esc(a.last)}">
+   <label class="f">Biyografi</label><input id="eb" value="${esc(a.bio)}">
+   <button onclick="sv('${a.key}')">💾 Kaydet</button></div>
+  <div class="card"><h2>🖼 Profil fotoğrafı</h2><input type="file" id="ep" accept="image/*"><button onclick="ph('${a.key}')">Fotoğrafı değiştir</button></div>
+  <div class="card"><h2>➕ Gruba katıl</h2><input id="ej" placeholder="Grup linki veya @kullanıcıadı"><button onclick="jn('${a.key}')">Katıl</button></div>
+  <button class="r" onclick="dl('${a.key}')">🗑 Hesabı sil</button>`;return}
+ el.innerHTML=S.accounts.map(a=>`<div class="card acc" onclick="openKey='${a.key}';renderAccs()">
+  <div class="av">${esc(nm(a)[0]||'?').toUpperCase()}</div>
+  <div><div class="n">${esc(nm(a))}</div><div class="s">@${esc(a.username||'-')}</div></div>
+  ${a.key===S.selected?'<span class="badge">Aktif</span>':'<span class="s" style="margin-left:auto">›</span>'}</div>`).join('')
+  +`<button class="g" onclick="tab('add')">➕ Yeni hesap ekle</button>`}
+
+async function load(){const d=await call('/api/state');if(d){S=d;render()}}
+
+async function sv(k){if(await call('/api/account/'+k+'/profile',{first:$('ef').value,last:$('el').value,bio:$('eb').value})){toast('Kaydedildi');load()}}
+async function ph(k){const f=$('ep').files[0];if(!f)return toast('Önce fotoğraf seç',false);const fd=new FormData();fd.append('file',f);if(await call('/api/account/'+k+'/photo',null,fd))toast('Fotoğraf güncellendi')}
+async function jn(k){if(await call('/api/account/'+k+'/join',{link:$('ej').value}))toast('Gruba katıldı')}
+async function se(k){if(await call('/api/select',{key:k})){toast('Aktif hesap değişti');load()}}
+async function dl(k){if(confirm('Hesap panelden silinsin mi?')&&await call('/api/account/'+k+'/delete',{})){openKey=null;load()}}
+async function setTarget(){const d=await call('/api/target',{chat:$('chat').value});if(d){toast('Hedef: '+d.title);load()}}
+
+function setStep(n){step=n;[1,2,3].forEach(i=>{$('p'+i).style.display=i===n?'block':'none';$('s'+i).className=i<=n?'d':''})}
+async function lp(){if(await call('/api/login/phone',{phone:$('phone').value})){toast('Kod gönderildi');setStep(2)}}
+async function lc(){const d=await call('/api/login/code',{code:$('code').value});if(!d)return;if(d.need_password){toast('Şifre gerekli');setStep(3)}else done()}
+async function lw(){if(await call('/api/login/password',{password:$('pw').value}))done()}
+function done(){toast('Hesap eklendi ✅');['phone','code','pw'].forEach(i=>$(i).value='');setStep(1);load();tab('acc')}
+
+function setMode(m){mode=m;$('m-video').className=m==='video'?'sel':'';$('m-audio').className=m==='audio'?'sel':''}
+function fileSel(){const f=$('file').files[0];$('fname').textContent=f?f.name+' ('+(f.size/1048576).toFixed(1)+' MB)':''}
+function play(){
+ const f=$('file').files[0];if(!f)return toast('Önce dosya seç',false);
+ const fd=new FormData();fd.append('mode',mode);fd.append('file',f);
+ const x=new XMLHttpRequest();x.open('POST','/api/play');$('bar').style.display='block';
+ x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Sesli sohbete bağlanılıyor...'}};
+ x.onload=()=>{$('bar').style.display='none';$('pt').textContent='';let d={};try{d=JSON.parse(x.responseText)}catch(e){}
+  if(x.status>=400||d.error)toast(d.error||'Hata oluştu',false);else{toast('▶️ Oynatılıyor');load()}};
+ x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
+ x.send(fd)}
+async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
+async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
+setStep(1);load();
+</script></body></html>
+"""
 
 
 async def index(request):
@@ -379,6 +483,7 @@ app.add_routes([
     web.post("/api/select", select),
     web.post("/api/target", target),
     web.post("/api/play", play),
+    web.post("/api/join", joinvc),
     web.post("/api/ctl", ctl),
 ])
 
