@@ -292,91 +292,123 @@ async def ctl(request):
 
 HTML = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f1115"><title>Sesli Panel</title>
+<meta name="theme-color" content="#0c0f14"><title>Sesli Panel</title>
 <style>
-:root{--bg:#f3f4f8;--card:#fff;--tx:#14161a;--mu:#6b7280;--ac:#4f7cff;--ac2:#7b5cff;--bd:#e4e6ec;--in:#f3f4f8;--ok:#1f9d55;--er:#d93a3a}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--tx:#eceef2;--mu:#8b93a1;--bd:#262a33;--in:#0f1115}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,sans-serif;padding-bottom:90px}
-header{padding:14px 14px 6px;padding-top:max(14px,env(safe-area-inset-top))}
-h1{margin:0 0 8px;font-size:20px}
-.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{background:var(--card);border:1px solid var(--bd);border-radius:20px;padding:4px 10px;font-size:12px;color:var(--mu)}
-.chip b{color:var(--tx);font-weight:600}.on{color:var(--ok)!important}
-main{padding:8px 14px}.tab{display:none}.tab.act{display:block}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:14px;margin-bottom:12px}
-.card h2{margin:0 0 10px;font-size:16px}.hint{color:var(--mu);font-size:13px;margin:6px 0}
-input,select{width:100%;padding:12px;border-radius:12px;border:1px solid var(--bd);background:var(--in);color:var(--tx);font:inherit;margin:4px 0}
-label.f{display:block;color:var(--mu);font-size:12px;margin-top:8px}
-button{font:inherit;border:0;border-radius:12px;padding:12px 14px;cursor:pointer;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;width:100%;margin:4px 0;font-weight:600}
-button.g{background:var(--in);color:var(--tx);border:1px solid var(--bd)}button.r{background:var(--er)}
+:root{--bg:#0c0f14;--s1:#151a22;--s2:#1d2430;--ln:#2a3240;--tx:#e9edf3;--mu:#8a95a6;--ac:#3d9bff;--on:#04121f;--live:#ff5238;--ok:#35c58a;--er:#ff5b5b;color-scheme:dark}
+@media(prefers-color-scheme:light){:root{--bg:#eef1f5;--s1:#fff;--s2:#f2f4f8;--ln:#dde2ea;--tx:#121722;--mu:#637085;--ac:#1a73e8;--on:#fff;--live:#e5391f;--ok:#1b9a64;--er:#d93a3a;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding-bottom:calc(84px + env(safe-area-inset-bottom))}
+.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:max(16px,env(safe-area-inset-top)) 18px 8px;max-width:680px;margin:0 auto}
+h1{margin:0;font-size:19px;font-weight:700;letter-spacing:-.02em}
+.pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--ln);background:var(--s1);border-radius:99px;padding:5px 12px;font-size:13px;color:var(--mu)}
+.pill.on{color:var(--live);border-color:color-mix(in srgb,var(--live) 50%,var(--ln))}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--mu);flex:none}
+.on .dot{background:var(--live);animation:pulse 1.6s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--live) 60%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
+main{max-width:680px;margin:0 auto;padding:8px 18px}
+.tab{display:none}.tab.act{display:block}
+h2{margin:0 0 4px;font-size:17px;letter-spacing:-.01em}
+.card{background:var(--s1);border:1px solid var(--ln);border-radius:20px;padding:18px;margin-bottom:14px}
+.hint{color:var(--mu);font-size:13.5px;margin:4px 0 10px}
+.live{padding:22px 20px;border-radius:26px}
+.live.on{border-color:color-mix(in srgb,var(--live) 55%,var(--ln));background:linear-gradient(180deg,color-mix(in srgb,var(--live) 12%,var(--s1)),var(--s1) 70%)}
+.live .st{display:flex;align-items:center;gap:8px;font-weight:600;color:var(--mu);margin-bottom:10px}
+.live.on .st{color:var(--live)}
+.live h2{font-size:24px;word-break:break-all;margin-bottom:2px}
+.live .sub{color:var(--mu);font-size:14px;margin-bottom:16px}
+input{width:100%;padding:13px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--s2);color:var(--tx);font:inherit;margin:4px 0}
+input:focus,button:focus-visible,.drop:focus-within{outline:2px solid var(--ac);outline-offset:2px}
+label.f{display:block;color:var(--mu);font-size:13px;margin-top:10px}
+button{font:inherit;display:flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:12px;padding:13px 16px;cursor:pointer;background:var(--ac);color:var(--on);width:100%;margin:6px 0 0;font-weight:600;transition:transform .1s,opacity .2s}
+button:active{transform:scale(.98)}
+button.g{background:var(--s2);color:var(--tx);border:1px solid var(--ln)}
+button.r{background:color-mix(in srgb,var(--er) 14%,var(--s2));color:var(--er);border:1px solid color-mix(in srgb,var(--er) 40%,var(--ln))}
+button.big{padding:16px;font-size:16px;border-radius:14px}
+body.busy button{opacity:.6;pointer-events:none}
 .row{display:flex;gap:8px}.row>*{flex:1}
-.seg{display:flex;background:var(--in);border:1px solid var(--bd);border-radius:12px;padding:3px;margin:6px 0}
-.seg button{background:none;color:var(--mu);margin:0;padding:9px}.seg button.sel{background:var(--card);color:var(--tx);box-shadow:0 1px 3px #0002}
-.drop{display:block;border:2px dashed var(--bd);border-radius:14px;padding:22px;text-align:center;color:var(--mu);cursor:pointer;margin:6px 0}
-.drop input{display:none}.drop b{display:block;color:var(--tx);margin-top:4px;word-break:break-all}
-.bar{height:6px;background:var(--in);border-radius:6px;overflow:hidden;margin-top:8px;display:none}.bar i{display:block;height:100%;width:0;background:var(--ac)}
-.acc{display:flex;align-items:center;gap:12px;padding:12px;cursor:pointer}
-.av{width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex:none}
-.acc .n{font-weight:600}.acc .s{font-size:13px;color:var(--mu)}.badge{margin-left:auto;font-size:11px;background:var(--ok);color:#fff;padding:3px 8px;border-radius:10px}
-.empty{text-align:center;color:var(--mu);padding:30px 10px}
-.steps{display:flex;gap:6px;margin-bottom:10px}.steps i{flex:1;height:4px;border-radius:4px;background:var(--bd)}.steps i.d{background:var(--ac)}
-nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--bd);padding-bottom:env(safe-area-inset-bottom)}
-nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;cursor:pointer}nav a span{display:block;font-size:20px}nav a.act{color:var(--ac);font-weight:700}
-#toast{position:fixed;left:14px;right:14px;top:14px;padding:12px;border-radius:12px;color:#fff;z-index:20;display:none;text-align:center}
-#toast.show{display:block}#toast.ok{background:var(--ok)}#toast.er{background:var(--er)}
+.seg{display:flex;background:var(--s2);border:1px solid var(--ln);border-radius:14px;padding:3px;margin:10px 0}
+.seg button{background:none;color:var(--mu);margin:0;padding:10px;border-radius:11px}
+.seg button.sel{background:var(--s1);color:var(--tx);box-shadow:0 1px 4px #0003}
+.drop{display:flex;flex-direction:column;align-items:center;gap:6px;border:1.5px dashed var(--ln);border-radius:16px;padding:26px 14px;text-align:center;color:var(--mu);cursor:pointer;margin:6px 0;transition:border-color .2s,background .2s}
+.drop.over,.drop.has{border-color:var(--ac);background:color-mix(in srgb,var(--ac) 8%,transparent)}
+.drop input{display:none}.drop b{color:var(--tx);word-break:break-all;font-weight:600}
+.bar{height:6px;background:var(--s2);border-radius:6px;overflow:hidden;margin:10px 0 0;display:none}.bar i{display:block;height:100%;width:0;background:var(--ac);transition:width .2s}
+.item{display:flex;align-items:center;gap:13px;padding:14px;cursor:pointer}
+.av{width:46px;height:46px;border-radius:15px;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:19px;flex:none}
+.item .n{font-weight:600}.item .s{font-size:13px;color:var(--mu)}
+.badge{margin-left:auto;font-size:12px;font-weight:600;color:var(--ok);border:1px solid color-mix(in srgb,var(--ok) 50%,var(--ln));padding:3px 10px;border-radius:99px}
+.empty{text-align:center;padding:30px 18px}.empty p{color:var(--mu);margin:6px 0 10px}
+.notice{display:flex;align-items:center;gap:12px;padding:14px 16px;cursor:pointer;border-color:color-mix(in srgb,var(--ac) 45%,var(--ln))}
+.notice span{flex:1;font-size:14px}
+.steps{display:flex;gap:6px;margin:8px 0 6px}.steps i{flex:1;height:4px;border-radius:4px;background:var(--ln);transition:background .3s}.steps i.d{background:var(--ac)}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:color-mix(in srgb,var(--s1) 92%,transparent);backdrop-filter:blur(14px);border-top:1px solid var(--ln);padding:6px 6px calc(6px + env(safe-area-inset-bottom));z-index:10}
+nav a{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:7px 0;color:var(--mu);font-size:12px;cursor:pointer;border-radius:12px}
+nav a.act{color:var(--ac);font-weight:600;background:color-mix(in srgb,var(--ac) 10%,transparent)}
+#toast{position:fixed;left:50%;bottom:calc(92px + env(safe-area-inset-bottom));transform:translate(-50%,20px);max-width:min(92vw,420px);padding:12px 18px;border-radius:14px;background:var(--tx);color:var(--bg);font-weight:500;z-index:20;opacity:0;pointer-events:none;transition:all .25s;text-align:center}
+#toast.show{opacity:1;transform:translate(-50%,0)}#toast.er{background:var(--er);color:#fff}
 #top{position:fixed;top:0;left:0;height:3px;width:0;background:var(--ac);z-index:30;transition:width .3s}body.busy #top{width:70%}
+@media(min-width:860px){
+ body{padding:0 0 0 200px}
+ nav{top:0;right:auto;width:200px;flex-direction:column;justify-content:flex-start;gap:4px;padding:24px 12px;border-top:0;border-right:1px solid var(--ln)}
+ nav a{flex:none;flex-direction:row;gap:12px;padding:12px 14px;font-size:15px}
+ #toast{bottom:28px}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
-<div id="top"></div><div id="toast"></div>
-<header><h1>🎧 Sesli Panel</h1><div class="chips" id="chips"></div></header>
+<div id="top"></div><div id="toast" role="status"></div>
+<header><h1>Sesli Panel</h1><span class="pill" id="pill"><span class="dot"></span><span id="pillT">Boşta</span></span></header>
 <main>
 
 <section class="tab act" id="t-play">
- <div class="card"><h2>🎬 Oynat</h2>
-  <div class="seg"><button id="m-video" class="sel" onclick="setMode('video')">🎞 Video</button><button id="m-audio" onclick="setMode('audio')">🎵 Sadece ses</button></div>
-  <label class="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()">📁 Dosya seç<b id="fname"></b></label>
+ <div id="setup"></div>
+ <div class="card live" id="live"></div>
+ <div class="card"><h2>Dosya oynat</h2>
+  <div class="hint">Videoyu ya da sadece sesini gruptaki sesli sohbete aktar.</div>
+  <div class="seg"><button id="m-video" class="sel" onclick="setMode('video')"><svg class="i" data-i="film"></svg>Video</button><button id="m-audio" onclick="setMode('audio')"><svg class="i" data-i="music"></svg>Sadece ses</button></div>
+  <label class="drop" id="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()"><svg class="i" data-i="up"></svg><span id="dtxt">Dosya seç veya buraya sürükle</span><b id="fname"></b></label>
   <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
-  <button onclick="play()">▶️ Sesli sohbette oynat</button>
- </div>
- <div class="card"><h2>🎛 Kontrol</h2>
-  <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
-  <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
-  <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık</button>
+  <button class="big" onclick="play()"><svg class="i" data-i="play"></svg>Sesli sohbette oynat</button>
  </div>
 </section>
 
 <section class="tab" id="t-acc"><div id="accs"></div></section>
 
 <section class="tab" id="t-grp">
- <div class="card"><h2>🎯 Hedef grup</h2>
-  <div class="hint">Şu anki: <b id="curT">seçilmedi</b></div>
+ <div class="card"><h2>Hedef grup</h2>
+  <div class="hint">Şu anki hedef: <b id="curT">seçilmedi</b></div>
   <input id="chat" placeholder="Grup ID, @kullanıcıadı veya davet linki">
-  <button onclick="setTarget()">Kaydet</button>
-  <div class="hint">Aktif hesap grupta olmalı. Davet linki verirsen hesap kendisi katılır. Sesli sohbet açık olmalı.</div>
+  <button onclick="setTarget()">Hedefi kaydet</button>
+  <div class="hint" style="margin-top:12px">Aktif hesap grupta olmalı. Davet linki girersen hesap gruba kendisi katılır. Grupta sesli sohbet açık olmalı.</div>
  </div>
 </section>
 
 <section class="tab" id="t-add">
- <div class="card"><h2>➕ Hesap ekle</h2>
+ <div class="card"><h2>Hesap ekle</h2>
   <div class="steps"><i id="s1"></i><i id="s2"></i><i id="s3"></i></div>
   <div id="p1"><label class="f">Telefon numarası</label><input id="phone" type="tel" placeholder="+905551234567"><button onclick="lp()">Kod gönder</button></div>
-  <div id="p2" style="display:none"><label class="f">Telegram'a gelen kod</label><input id="code" inputmode="numeric" placeholder="12345"><button onclick="lc()">Onayla</button></div>
-  <div id="p3" style="display:none"><label class="f">İki adımlı doğrulama şifresi</label><input id="pw" type="password"><button onclick="lw()">Onayla</button></div>
+  <div id="p2" style="display:none"><label class="f">Telegram'a gelen kod</label><input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="12345"><button onclick="lc()">Kodu onayla</button></div>
+  <div id="p3" style="display:none"><label class="f">İki adımlı doğrulama şifresi</label><input id="pw" type="password"><button onclick="lw()">Şifreyi onayla</button></div>
  </div>
 </section>
 </main>
 
 <nav>
- <a class="act" id="n-play" onclick="tab('play')"><span>🎬</span>Oynat</a>
- <a id="n-acc" onclick="tab('acc')"><span>👥</span>Hesaplar</a>
- <a id="n-grp" onclick="tab('grp')"><span>🎯</span>Grup</a>
- <a id="n-add" onclick="tab('add')"><span>➕</span>Ekle</a>
+ <a class="act" id="n-play" onclick="tab('play')"><svg class="i" data-i="play"></svg>Oynat</a>
+ <a id="n-acc" onclick="tab('acc')"><svg class="i" data-i="users"></svg>Hesaplar</a>
+ <a id="n-grp" onclick="tab('grp')"><svg class="i" data-i="target"></svg>Grup</a>
+ <a id="n-add" onclick="tab('add')"><svg class="i" data-i="plus"></svg>Ekle</a>
 </nav>
 
 <script>
 const $=id=>document.getElementById(id);
-const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const IC={play:'<path d="M7 5l12 7-12 7z"/>',pause:'<path d="M8 5v14M16 5v14"/>',stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-6 6.5-6s6.5 2.5 6.5 6M16 4.5a3.5 3.5 0 010 7M18 14c2.2.6 3.5 2.6 3.5 6"/>',target:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',plus:'<path d="M12 5v14M5 12h14"/>',up:'<path d="M12 16V4M7 9l5-5 5 5M4 20h16"/>',back:'<path d="M15 5l-7 7 7 7"/>',trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',check:'<path d="M5 12l5 5 9-10"/>',chev:'<path d="M9 5l7 7-7 7"/>',film:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4-2.5z"/>',music:'<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>'};
+const svg=n=>`<svg class="i" viewBox="0 0 24 24">${IC[n]}</svg>`;
+document.querySelectorAll('svg[data-i]').forEach(e=>{e.setAttribute('viewBox','0 0 24 24');e.innerHTML=IC[e.dataset.i]});
 let S={accounts:[],selected:null,target:null,playing:null},openKey=null,mode='video',step=1;
 
-function toast(t,ok=true){const e=$('toast');e.textContent=t;e.className='show '+(ok?'ok':'er');clearTimeout(toast.t);toast.t=setTimeout(()=>e.className='',4000)}
+function toast(t,ok=true){const e=$('toast');e.textContent=t;e.className='show '+(ok?'':'er');clearTimeout(toast.t);toast.t=setTimeout(()=>e.className='',3800)}
 async function call(url,body,form){
  document.body.classList.add('busy');
  try{const r=await fetch(url,{method:body||form?'POST':'GET',headers:form?{}:{'Content-Type':'application/json'},body:form||(body?JSON.stringify(body):undefined)});
@@ -391,66 +423,80 @@ function tab(n){
  if(n==='acc'){openKey=null;renderAccs()}window.scrollTo(0,0)}
 
 const nm=a=>((a.first+' '+a.last).trim()||a.username||a.key);
+const hue=k=>[...String(k)].reduce((h,c)=>(h*31+c.charCodeAt(0))%360,7);
+const avatar=a=>`<div class="av" style="background:hsl(${hue(a.key)} 52% 42%)">${esc(nm(a)[0]||'?').toUpperCase()}</div>`;
+
 function render(){
- const act=S.accounts.find(a=>a.key===S.selected);
- $('chips').innerHTML=`<span class="chip">🎯 <b>${esc(S.target||'seçilmedi')}</b></span>
- <span class="chip">👤 <b>${esc(act?nm(act):'hesap yok')}</b></span>
- <span class="chip ${S.playing?'on':''}">${S.playing?'🟢 Sesli sohbette':'⚪ Boşta'}</span>`;
+ const act=S.accounts.find(a=>a.key===S.selected),pl=S.accounts.find(a=>a.key===S.playing);
+ const on=!!S.playing;
+ $('pill').className='pill'+(on?' on':'');$('pillT').textContent=on?'Canlı':'Boşta';
  $('curT').textContent=S.target||'seçilmedi';
+ $('setup').innerHTML=!S.accounts.length?`<div class="card notice" onclick="tab('add')">${svg('plus')}<span>Başlamak için bir Telegram hesabı ekle</span>${svg('chev')}</div>`
+  :!S.target?`<div class="card notice" onclick="tab('grp')">${svg('target')}<span>Oynatmak için hedef grubu seç</span>${svg('chev')}</div>`:'';
+ const L=$('live');L.className='card live'+(on?' on':'');
+ L.innerHTML=`<div class="st"><span class="dot"></span>${on?'Sesli sohbette canlı':'Yayın kapalı'}</div>
+  <h2>${esc(S.target||'Hedef grup yok')}</h2>
+  <div class="sub">${esc(on?(pl?nm(pl):'Hesap'):(act?nm(act):'Hesap yok'))} ${on?'yayında':'ile bağlanacak'}</div>
+  ${on?`<div class="row"><button class="g" onclick="ctl('pause')">${svg('pause')}Duraklat</button><button class="g" onclick="ctl('resume')">${svg('play')}Devam et</button></div>
+   <button class="r" onclick="ctl('stop')">${svg('stop')}Bitir ve çık</button>`
+  :`<button class="g" onclick="joinvc()">${svg('mic')}Sadece sesli sohbete katıl</button>`}`;
  renderAccs()}
 
 function renderAccs(){
  const el=$('accs');
- if(!S.accounts.length){el.innerHTML=`<div class="card empty">Henüz hesap yok.<button style="margin-top:12px" onclick="tab('add')">➕ Hesap ekle</button></div>`;return}
+ if(!S.accounts.length){el.innerHTML=`<div class="card empty"><h2>Henüz hesap yok</h2><p>Sesli sohbete katılacak ilk hesabını ekle.</p><button onclick="tab('add')">${svg('plus')}Hesap ekle</button></div>`;return}
  if(openKey){
   const a=S.accounts.find(x=>x.key===openKey);if(!a){openKey=null;return renderAccs()}
-  el.innerHTML=`<button class="g" onclick="openKey=null;renderAccs()">⬅️ Hesaplar</button>
-  <div class="card"><div class="acc" style="padding:0 0 10px;cursor:default"><div class="av">${esc(nm(a)[0]||'?').toUpperCase()}</div>
-   <div><div class="n">${esc(nm(a))}</div><div class="s">@${esc(a.username||'-')} • ${esc(a.key)}</div></div>
+  el.innerHTML=`<button class="g" style="margin:0 0 12px;width:auto" onclick="openKey=null;renderAccs()">${svg('back')}Hesaplar</button>
+  <div class="card"><div class="item" style="padding:0;cursor:default">${avatar(a)}
+   <div><div class="n">${esc(nm(a))}</div><div class="s">@${esc(a.username||'-')} · ${esc(a.key)}</div></div>
    ${a.key===S.selected?'<span class="badge">Aktif</span>':''}</div>
-   ${a.key!==S.selected?`<button onclick="se('${a.key}')">✅ Aktif hesap yap</button>`:''}</div>
-  <div class="card"><h2>✏️ Profil</h2>
+   ${a.key!==S.selected?`<button style="margin-top:14px" onclick="se('${esc(a.key)}')">${svg('check')}Aktif hesap yap</button>`:''}</div>
+  <div class="card"><h2>Profil</h2>
    <label class="f">Ad</label><input id="ef" value="${esc(a.first)}">
    <label class="f">Soyad</label><input id="el" value="${esc(a.last)}">
    <label class="f">Biyografi</label><input id="eb" value="${esc(a.bio)}">
-   <button onclick="sv('${a.key}')">💾 Kaydet</button></div>
-  <div class="card"><h2>🖼 Profil fotoğrafı</h2><input type="file" id="ep" accept="image/*"><button onclick="ph('${a.key}')">Fotoğrafı değiştir</button></div>
-  <div class="card"><h2>➕ Gruba katıl</h2><input id="ej" placeholder="Grup linki veya @kullanıcıadı"><button onclick="jn('${a.key}')">Katıl</button></div>
-  <button class="r" onclick="dl('${a.key}')">🗑 Hesabı sil</button>`;return}
- el.innerHTML=S.accounts.map(a=>`<div class="card acc" onclick="openKey='${a.key}';renderAccs()">
-  <div class="av">${esc(nm(a)[0]||'?').toUpperCase()}</div>
-  <div><div class="n">${esc(nm(a))}</div><div class="s">@${esc(a.username||'-')}</div></div>
-  ${a.key===S.selected?'<span class="badge">Aktif</span>':'<span class="s" style="margin-left:auto">›</span>'}</div>`).join('')
-  +`<button class="g" onclick="tab('add')">➕ Yeni hesap ekle</button>`}
+   <button onclick="sv('${esc(a.key)}')">Değişiklikleri kaydet</button></div>
+  <div class="card"><h2>Profil fotoğrafı</h2><input type="file" id="ep" accept="image/*"><button onclick="ph('${esc(a.key)}')">Fotoğrafı değiştir</button></div>
+  <div class="card"><h2>Gruba katıl</h2><input id="ej" placeholder="Grup linki veya @kullanıcıadı"><button onclick="jn('${esc(a.key)}')">Gruba katıl</button></div>
+  <button class="r" onclick="dl('${esc(a.key)}')">${svg('trash')}Hesabı sil</button>`;return}
+ el.innerHTML=S.accounts.map(a=>`<div class="card item" onclick="openKey='${esc(a.key)}';renderAccs()">
+  ${avatar(a)}<div><div class="n">${esc(nm(a))}</div><div class="s">@${esc(a.username||'-')}</div></div>
+  ${a.key===S.selected?'<span class="badge">Aktif</span>':`<span class="s" style="margin-left:auto;color:var(--mu)">${svg('chev')}</span>`}</div>`).join('')
+  +`<button class="g" onclick="tab('add')">${svg('plus')}Yeni hesap ekle</button>`}
 
 async function load(){const d=await call('/api/state');if(d){S=d;render()}}
 
-async function sv(k){if(await call('/api/account/'+k+'/profile',{first:$('ef').value,last:$('el').value,bio:$('eb').value})){toast('Kaydedildi');load()}}
-async function ph(k){const f=$('ep').files[0];if(!f)return toast('Önce fotoğraf seç',false);const fd=new FormData();fd.append('file',f);if(await call('/api/account/'+k+'/photo',null,fd))toast('Fotoğraf güncellendi')}
+async function sv(k){if(await call('/api/account/'+k+'/profile',{first:$('ef').value,last:$('el').value,bio:$('eb').value})){toast('Profil kaydedildi');load()}}
+async function ph(k){const f=$('ep').files[0];if(!f)return toast('Önce bir fotoğraf seç',false);const fd=new FormData();fd.append('file',f);if(await call('/api/account/'+k+'/photo',null,fd))toast('Fotoğraf güncellendi')}
 async function jn(k){if(await call('/api/account/'+k+'/join',{link:$('ej').value}))toast('Gruba katıldı')}
 async function se(k){if(await call('/api/select',{key:k})){toast('Aktif hesap değişti');load()}}
-async function dl(k){if(confirm('Hesap panelden silinsin mi?')&&await call('/api/account/'+k+'/delete',{})){openKey=null;load()}}
-async function setTarget(){const d=await call('/api/target',{chat:$('chat').value});if(d){toast('Hedef: '+d.title);load()}}
+async function dl(k){if(confirm('Hesap panelden silinsin mi?')&&await call('/api/account/'+k+'/delete',{})){openKey=null;toast('Hesap silindi');load()}}
+async function setTarget(){const d=await call('/api/target',{chat:$('chat').value});if(d){toast('Hedef kaydedildi: '+d.title);load()}}
 
 function setStep(n){step=n;[1,2,3].forEach(i=>{$('p'+i).style.display=i===n?'block':'none';$('s'+i).className=i<=n?'d':''})}
 async function lp(){if(await call('/api/login/phone',{phone:$('phone').value})){toast('Kod gönderildi');setStep(2)}}
-async function lc(){const d=await call('/api/login/code',{code:$('code').value});if(!d)return;if(d.need_password){toast('Şifre gerekli');setStep(3)}else done()}
+async function lc(){const d=await call('/api/login/code',{code:$('code').value});if(!d)return;if(d.need_password){toast('İki adımlı doğrulama şifresi gerekli');setStep(3)}else done()}
 async function lw(){if(await call('/api/login/password',{password:$('pw').value}))done()}
-function done(){toast('Hesap eklendi ✅');['phone','code','pw'].forEach(i=>$(i).value='');setStep(1);load();tab('acc')}
+function done(){toast('Hesap eklendi');['phone','code','pw'].forEach(i=>$(i).value='');setStep(1);load();tab('acc')}
 
 function setMode(m){mode=m;$('m-video').className=m==='video'?'sel':'';$('m-audio').className=m==='audio'?'sel':''}
-function fileSel(){const f=$('file').files[0];$('fname').textContent=f?f.name+' ('+(f.size/1048576).toFixed(1)+' MB)':''}
+function fileSel(){const f=$('file').files[0];$('fname').textContent=f?f.name+' ('+(f.size/1048576).toFixed(1)+' MB)':'';$('dtxt').textContent=f?'Seçilen dosya':'Dosya seç veya buraya sürükle';$('drop').classList.toggle('has',!!f)}
+const dz=$('drop');
+['dragover','dragenter'].forEach(e=>dz.addEventListener(e,ev=>{ev.preventDefault();dz.classList.add('over')}));
+['dragleave','drop'].forEach(e=>dz.addEventListener(e,()=>dz.classList.remove('over')));
+dz.addEventListener('drop',ev=>{ev.preventDefault();if(ev.dataTransfer.files.length){$('file').files=ev.dataTransfer.files;fileSel()}});
 function play(){
- const f=$('file').files[0];if(!f)return toast('Önce dosya seç',false);
+ const f=$('file').files[0];if(!f)return toast('Önce bir dosya seç',false);
  const fd=new FormData();fd.append('mode',mode);fd.append('file',f);
  const x=new XMLHttpRequest();x.open('POST','/api/play');$('bar').style.display='block';
  x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Sesli sohbete bağlanılıyor...'}};
  x.onload=()=>{$('bar').style.display='none';$('pt').textContent='';let d={};try{d=JSON.parse(x.responseText)}catch(e){}
-  if(x.status>=400||d.error)toast(d.error||'Hata oluştu',false);else{toast('▶️ Oynatılıyor');load()}};
+  if(x.status>=400||d.error)toast(d.error||'Bir hata oluştu',false);else{toast('Oynatılıyor');load()}};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
-async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
-async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
+async function joinvc(){if(await call('/api/join',{})){toast('Sesli sohbete katıldı');load()}}
+async function ctl(a){if(await call('/api/ctl',{action:a})){toast({pause:'Duraklatıldı',resume:'Devam ediyor',stop:'Yayın bitti'}[a]);load()}}
 setStep(1);load();
 </script></body></html>
 """
