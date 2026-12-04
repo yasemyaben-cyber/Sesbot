@@ -7,16 +7,18 @@ Ortam değişkenleri:
   DATA_DIR           -> kalıcı disk yolu (Railway Volume: /data)
   PORT               -> Railway otomatik verir
 """
+import asyncio
 import base64
 import hmac
 import json
 import os
 import re
 import time
+from collections import deque
 
 from aiohttp import web
 from pyrogram import Client
-from pyrogram.errors import SessionPasswordNeeded, UserAlreadyParticipant
+from pyrogram.errors import FloodWait, SessionPasswordNeeded, UserAlreadyParticipant
 from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream, VideoQuality
 
@@ -40,6 +42,30 @@ LOGIN = {}    # bekleyen giriş
 STATE = {"playing": None, "file": None, "joined": set()}
 
 
+# ---------- Katılım kayıtları ----------
+LOG = deque(maxlen=300)
+LOG_FILE = os.path.join(DATA_DIR, "join.log")
+if os.path.exists(LOG_FILE):
+    with open(LOG_FILE, encoding="utf-8") as _f:
+        for _line in _f.readlines()[-300:]:
+            try:
+                LOG.append(json.loads(_line))
+            except Exception:
+                pass
+
+
+def log_event(key, ok, msg):
+    name = ACC.get(key, {}).get("name", key)
+    e = {"t": time.strftime("%d.%m %H:%M:%S"), "acc": name, "ok": ok, "msg": msg}
+    LOG.append(e)
+    print(("OK  " if ok else "HATA") + f" [{name}] {msg}", flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def save():
     with open(DB_FILE, "w") as f:
         json.dump(DB, f)
@@ -57,7 +83,8 @@ async def start_account(session):
     await pc.start()
     me = await c.get_me()
     key = str(me.id)
-    ACC[key] = {"client": c, "calls": pc}
+    ACC[key] = {"client": c, "calls": pc,
+                "name": me.first_name or me.username or key}
     DB["sessions"][key] = session
     if DB.get("selected") not in ACC:
         DB["selected"] = key
@@ -73,6 +100,67 @@ def current():
         k = next(iter(ACC))
         return k, ACC[k]
     return None, None
+
+
+def make_stream(path, mode):
+    if mode == "video":
+        return MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                           video_parameters=VideoQuality.HD_720p)
+    return MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                       video_flags=MediaStream.Flags.IGNORE)
+
+
+async def ensure_member(key, acc):
+    """Hesap grupta değilse kayıtlı link/kullanıcı adıyla otomatik katılır."""
+    c = acc["client"]
+    try:
+        m = await c.get_chat_member(DB["target"], "me")
+        if m.status.name not in ("LEFT", "BANNED"):
+            return
+    except Exception:
+        pass  # üye değil ya da grup bu hesap için henüz bilinmiyor
+    link = DB.get("target_link")
+    if not link:
+        raise Exception("Grupta değil ve katılma linki yok (hedefi davet linki "
+                        "veya @kullanıcıadı ile kaydet)")
+    for attempt in (1, 2):
+        try:
+            await c.join_chat(link)
+            log_event(key, True, "Gruba otomatik katıldı")
+            return
+        except UserAlreadyParticipant:
+            return
+        except FloodWait as e:
+            if attempt == 1 and e.value <= 20:
+                await asyncio.sleep(e.value + 1)
+            else:
+                raise Exception(f"Telegram sınırı: {e.value} sn beklemek gerekiyor")
+
+
+async def bring(targets, path=None, mode="video"):
+    """Hesapları sesli sohbete sokar (path verilirse medya da oynatır).
+    Dönen: (başarılı anahtarlar, {anahtar: hata})"""
+    ok, errors = [], {}
+    sem = asyncio.Semaphore(3)  # aynı anda en fazla 3 hesap (ffmpeg/flood yükü)
+
+    async def one(key, acc):
+        async with sem:
+            try:
+                await ensure_member(key, acc)
+                if path:
+                    coro = acc["calls"].play(DB["target"], make_stream(path, mode))
+                else:
+                    coro = acc["calls"].play(DB["target"])
+                await asyncio.wait_for(coro, 90)
+                STATE["joined"].add(key)
+                ok.append(key)
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"[:200]
+                errors[key] = msg
+                log_event(key, False, "Katılamadı — " + msg)
+
+    await asyncio.gather(*(one(k, a) for k, a in targets))
+    return ok, errors
 
 
 # ---------- Güvenlik: Basic Auth ----------
@@ -225,8 +313,22 @@ async def target(request):
     else:
         chat = await c.get_chat(int(t) if t.lstrip("-").isdigit() else t)
     DB["target"] = chat.id
+    # Diğer hesapların otomatik katılabilmesi için bir katılma yolu sakla
+    link = None
+    if "t.me/+" in t or "joinchat" in t:
+        link = t
+    elif not t.lstrip("-").isdigit():
+        link = t if t.startswith(("@", "http")) else "@" + t
+    elif chat.username:
+        link = "@" + chat.username
+    else:
+        try:  # yönetici isek davet linki üretilebilir
+            link = await c.export_chat_invite_link(chat.id)
+        except Exception:
+            link = None
+    DB["target_link"] = link
     save()
-    return {"title": chat.title}
+    return {"title": chat.title, "autojoin": bool(link)}
 
 
 @api
@@ -237,13 +339,15 @@ async def play(request):
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
     reader = await request.multipart()
-    mode, path = "video", None
+    mode, path, use_all = "video", None, False
     while True:
         part = await reader.next()
         if part is None:
             break
         if part.name == "mode":
             mode = await part.text()
+        elif part.name == "all":
+            use_all = (await part.text()) == "1"
         elif part.name == "file" and part.filename:
             path = os.path.join(MEDIA, f"{int(time.time())}_{os.path.basename(part.filename)}")
             with open(path, "wb") as f:
@@ -251,18 +355,16 @@ async def play(request):
                     f.write(chunk)
     if not path:
         raise Exception("Dosya seçilmedi")
-    if mode == "video":
-        stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                             video_parameters=VideoQuality.HD_720p)
-    else:
-        stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                             video_flags=MediaStream.Flags.IGNORE)
-    await acc["calls"].play(DB["target"], stream)
-    STATE["playing"] = key
-    STATE["joined"].add(key)
+    targets = list(ACC.items()) if use_all else [(key, acc)]
+    ok, errors = await bring(targets, path, mode)
+    if not ok:
+        first = next(iter(errors.values()), "bilinmeyen hata")
+        raise Exception(f"Hiçbir hesap başlayamadı. {first}")
+    STATE["playing"] = key if key in ok else ok[0]
     old, STATE["file"] = STATE["file"], path
     if old and old != path and os.path.exists(old):
         os.remove(old)
+    return {"ok": True, "started": len(ok), "failed": len(errors)}
 
 
 @api
@@ -283,19 +385,12 @@ async def joinall(request):
         raise Exception("Önce hesap ekle")
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
-    ok, fail = [], []
-    for key, a in list(ACC.items()):
-        try:
-            await a["calls"].play(DB["target"])
-            STATE["joined"].add(key)
-            ok.append(key)
-        except Exception as e:
-            fail.append(f"{key}: {type(e).__name__}")
+    ok, errors = await bring(list(ACC.items()))
     if not ok:
-        raise Exception("Hiçbir hesap katılamadı. Hesaplar grupta olmalı. " + ", ".join(fail))
+        raise Exception("Hiçbir hesap katılamadı. " + "; ".join(errors.values())[:300])
     if STATE["playing"] not in ACC:
         STATE["playing"] = ok[0]
-    return {"ok": True, "joined": len(ok), "failed": len(fail)}
+    return {"ok": True, "joined": len(ok), "failed": len(errors)}
 
 
 @api
@@ -314,18 +409,29 @@ async def leaveall(request):
 @api
 async def ctl(request):
     action = (await request.json())["action"]
-    key = STATE["playing"]
-    if key not in ACC:
+    keys = [k for k in STATE["joined"] if k in ACC]
+    if not keys:
         raise Exception("Şu an çalan yok")
-    pc, t = ACC[key]["calls"], DB["target"]
-    if action == "pause":
-        await pc.pause(t)
-    elif action == "resume":
-        await pc.resume(t)
-    else:
-        await pc.leave_call(t)
-        STATE["joined"].discard(key)
+    t = DB["target"]
+    for k in keys:  # tüm seste olan hesaplara uygula
+        pc = ACC[k]["calls"]
+        try:
+            if action == "pause":
+                await pc.pause(t)
+            elif action == "resume":
+                await pc.resume(t)
+            else:
+                await pc.leave_call(t)
+        except Exception as e:
+            log_event(k, False, f"{action} başarısız — {type(e).__name__}: {e}"[:200])
+    if action not in ("pause", "resume"):
+        STATE["joined"].clear()
         STATE["playing"] = None
+
+
+@api
+async def logs(request):
+    return {"logs": list(LOG)}
 
 
 HTML = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
@@ -406,7 +512,9 @@ nav a.act{color:var(--ac);font-weight:600;background:color-mix(in srgb,var(--ac)
   <div class="seg"><button id="m-video" class="sel" onclick="setMode('video')"><svg class="i" data-i="film"></svg>Video</button><button id="m-audio" onclick="setMode('audio')"><svg class="i" data-i="music"></svg>Sadece ses</button></div>
   <label class="drop" id="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()"><svg class="i" data-i="up"></svg><span id="dtxt">Dosya seç veya buraya sürükle</span><b id="fname"></b></label>
   <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
-  <button class="big" onclick="play()"><svg class="i" data-i="play"></svg>Sesli sohbette oynat</button>
+  <button class="big" onclick="play(true)"><svg class="i" data-i="users"></svg>Tüm hesaplarla oynat</button>
+  <button class="big g" onclick="play(false)"><svg class="i" data-i="play"></svg>Sadece aktif hesapla oynat</button>
+  <div class="hint">Gruba üye olmayan hesaplar otomatik katılır; katılamayanlar Grup sekmesindeki kayıtlara yazılır.</div>
  </div>
 </section>
 
@@ -417,7 +525,12 @@ nav a.act{color:var(--ac);font-weight:600;background:color-mix(in srgb,var(--ac)
   <div class="hint">Şu anki hedef: <b id="curT">seçilmedi</b></div>
   <input id="chat" placeholder="Grup ID, @kullanıcıadı veya davet linki">
   <button onclick="setTarget()">Hedefi kaydet</button>
-  <div class="hint" style="margin-top:12px">Aktif hesap grupta olmalı. Davet linki girersen hesap gruba kendisi katılır. Grupta sesli sohbet açık olmalı.</div>
+  <div class="hint" style="margin-top:12px">Aktif hesap grupta olmalı. Diğer hesapların otomatik katılabilmesi için davet linki veya @kullanıcıadı gir. Grupta sesli sohbet açık olmalı.</div>
+ </div>
+ <div class="card"><h2>Katılım kayıtları</h2>
+  <div class="hint">Otomatik katılan ve katılamayan hesaplar (en yeni üstte).</div>
+  <div id="logs"></div>
+  <button class="g" onclick="loadLogs()">Yenile</button>
  </div>
 </section>
 
@@ -458,7 +571,7 @@ function tab(n){
  document.querySelectorAll('.tab').forEach(e=>e.classList.remove('act'));
  document.querySelectorAll('nav a').forEach(e=>e.classList.remove('act'));
  $('t-'+n).classList.add('act');$('n-'+n).classList.add('act');
- if(n==='acc'){openKey=null;renderAccs()}window.scrollTo(0,0)}
+ if(n==='acc'){openKey=null;renderAccs()}if(n==='grp')loadLogs();window.scrollTo(0,0)}
 
 const nm=a=>((a.first+' '+a.last).trim()||a.username||a.key);
 const hue=k=>[...String(k)].reduce((h,c)=>(h*31+c.charCodeAt(0))%360,7);
@@ -526,15 +639,20 @@ const dz=$('drop');
 ['dragover','dragenter'].forEach(e=>dz.addEventListener(e,ev=>{ev.preventDefault();dz.classList.add('over')}));
 ['dragleave','drop'].forEach(e=>dz.addEventListener(e,()=>dz.classList.remove('over')));
 dz.addEventListener('drop',ev=>{ev.preventDefault();if(ev.dataTransfer.files.length){$('file').files=ev.dataTransfer.files;fileSel()}});
-function play(){
+function play(all){
  const f=$('file').files[0];if(!f)return toast('Önce bir dosya seç',false);
- const fd=new FormData();fd.append('mode',mode);fd.append('file',f);
+ const fd=new FormData();fd.append('mode',mode);fd.append('all',all?'1':'0');fd.append('file',f);
  const x=new XMLHttpRequest();x.open('POST','/api/play');$('bar').style.display='block';
- x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Sesli sohbete bağlanılıyor...'}};
+ x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Hesaplar sesli sohbete bağlanıyor...'}};
  x.onload=()=>{$('bar').style.display='none';$('pt').textContent='';let d={};try{d=JSON.parse(x.responseText)}catch(e){}
-  if(x.status>=400||d.error)toast(d.error||'Bir hata oluştu',false);else{toast('Oynatılıyor');load()}};
+  if(x.status>=400||d.error)toast(d.error||'Bir hata oluştu',false);
+  else if(d.failed)toast(d.started+' hesap başladı, '+d.failed+' hesap katılamadı (Grup sekmesinde kayıt var)',false);
+  else toast(d.started>1?d.started+' hesapla oynatılıyor':'Oynatılıyor');
+  load();if(d.failed)loadLogs()};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
+async function loadLogs(){const d=await call('/api/logs');if(!d)return;
+ $('logs').innerHTML=d.logs.length?d.logs.slice().reverse().map(l=>`<div class="hint" style="color:var(${l.ok?'--ok':'--er'});margin:6px 0">${esc(l.t)} · <b>${esc(l.acc)}</b> — ${esc(l.msg)}</div>`).join(''):'<div class="hint">Henüz kayıt yok</div>'}
 async function joinall(){const d=await call('/api/joinall',{});if(d){toast(d.joined+' hesap sesli sohbete girdi'+(d.failed?', '+d.failed+' hesap girilemedi':''),!d.failed);load()}}
 async function leaveall(){if(await call('/api/leaveall',{})){toast('Tüm hesaplar çıktı');load()}}
 async function joinvc(){if(await call('/api/join',{})){toast('Sesli sohbete katıldı');load()}}
@@ -575,6 +693,7 @@ app.add_routes([
     web.post("/api/joinall", joinall),
     web.post("/api/leaveall", leaveall),
     web.post("/api/ctl", ctl),
+    web.get("/api/logs", logs),
 ])
 
 if __name__ == "__main__":
