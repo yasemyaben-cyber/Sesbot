@@ -1,3 +1,3 @@
-pyrogram
+kurigram
 py-tgcalls
 aiohttp
