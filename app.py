@@ -7,6 +7,7 @@ Ortam değişkenleri:
   DATA_DIR           -> kalıcı disk yolu (Railway Volume: /data)
   PORT               -> Railway otomatik verir
 """
+import array
 import asyncio
 import audioop
 import base64
@@ -66,7 +67,8 @@ STATE = {"playing": None, "file": None}
 MIC = {"token": None, "active": False}
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
-        "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {}}
+        "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {},
+        "ch": REC_CH, "chk": False}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -372,10 +374,23 @@ async def tts(request):
         os.remove(old)
 
 
+def looks_stereo(data):
+    """Gelen parça aslında aynı iki kanalın üst üste binmiş hali mi?"""
+    a = array.array("h", data[: len(data) // 4 * 4])
+    L, R = a[0::2], a[1::2]
+    if not L:
+        return False
+    mean = sum(abs(x) for x in L) / len(L)
+    if mean < 100:
+        return False
+    diff = sum(abs(x - y) for x, y in zip(L, R)) / len(L)
+    return diff < mean * 0.002
+
+
 def make_wav(pcm):
     bio = io.BytesIO()
     with wave.open(bio, "wb") as w:
-        w.setnchannels(REC_CH)
+        w.setnchannels(CHAT["ch"])
         w.setsampwidth(2)
         w.setframerate(REC_RATE)
         w.writeframes(pcm)
@@ -433,15 +448,20 @@ async def groq_model():
 async def groq_chat(text):
     msgs = [{"role": "system", "content": CHAT["persona"]}] + CHAT["hist"][-6:]
     msgs.append({"role": "user", "content": text})
+    model = await groq_model()
+    extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
     async with ClientSession() as cs:
         async with cs.post("https://api.groq.com/openai/v1/chat/completions",
                            headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                           json={"model": await groq_model(), "messages": msgs,
-                                 "max_tokens": 150, "temperature": 0.8}) as r:
+                           json={"model": model, "messages": msgs,
+                                 "max_tokens": 700, "temperature": 0.8, **extra}) as r:
             d = await r.json()
             if r.status != 200:
                 raise Exception(f"Groq {r.status}: {str(d)[:150]}")
-    reply = d["choices"][0]["message"]["content"].strip()
+    reply = (d["choices"][0]["message"].get("content") or "").strip()
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S).strip()
+    if not reply:
+        raise Exception(f"{model} boş cevap döndürdü")
     CHAT["hist"] += [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
     CHAT["hist"] = CHAT["hist"][-12:]
     return reply
@@ -517,7 +537,12 @@ async def _on_frames(update):
             continue
         b = CHAT["bufs"].setdefault(fr.ssrc, {"pcm": bytearray(), "speech": 0.0,
                                               "sil": 0.0, "pre": bytearray()})
-        dur = len(data) / (2 * REC_CH * REC_RATE)
+        if not CHAT["chk"] and audioop.rms(data, 2) > VAD_THRESHOLD:
+            CHAT["chk"] = True
+            if CHAT["ch"] == 1 and looks_stereo(data):
+                CHAT["ch"] = 2
+            CHAT["log"].append(["Ses biçimi", f'{CHAT["ch"]} kanal, {REC_RATE} Hz'])
+        dur = len(data) / (2 * CHAT["ch"] * REC_RATE)
         if audioop.rms(data, 2) > VAD_THRESHOLD:
             if not b["pcm"]:
                 b["pcm"] += b["pre"]  # konuşmanın ilk hecesi kesilmesin
@@ -530,7 +555,7 @@ async def _on_frames(update):
             b["sil"] += dur
         else:
             b["pre"] += data
-            b["pre"] = b["pre"][-(2 * REC_CH * REC_RATE * 3 // 10):]
+            b["pre"] = b["pre"][-(2 * CHAT["ch"] * REC_RATE * 3 // 10):]
         if b["pcm"] and (b["sil"] >= 0.9 or b["speech"] >= 20):
             seg, sp = bytes(b["pcm"]), b["speech"]
             b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
@@ -557,7 +582,7 @@ async def chat_start(request):
                 model=d.get("model") if d.get("model") in ("eleven_v3", "eleven_multilingual_v2") else "eleven_v3",
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
                 log=[], hist=[], bufs={}, busy=False, until=0.0,
-                stat={"n": 0, "rms": 0, "len": 0})
+                stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False)
     CHAT["upd"] = {}
     vers = []
     for p in ("py-tgcalls", "ntgcalls", "kurigram"):
