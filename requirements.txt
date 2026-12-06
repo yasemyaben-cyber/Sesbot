@@ -1,3 +1,5 @@
-kurigram
+pyrogram
+tgcrypto
 py-tgcalls
 aiohttp
+google-genai
