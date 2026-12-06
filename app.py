@@ -44,7 +44,7 @@ ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
-VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 500))  # konuşma algılama eşiği
+VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))  # konuşma algılama eşiği
 DEFAULT_PERSONA = (
     "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
     "Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde "
@@ -388,6 +388,8 @@ async def groq_stt(wav):
     fd.add_field("model", "whisper-large-v3-turbo")
     fd.add_field("language", "tr")
     fd.add_field("response_format", "json")
+    fd.add_field("temperature", "0")
+    fd.add_field("prompt", "Türkçe günlük sohbet.")
     async with ClientSession() as cs:
         async with cs.post("https://api.groq.com/openai/v1/audio/transcriptions",
                            headers={"Authorization": f"Bearer {GROQ_KEY}"}, data=fd) as r:
@@ -397,13 +399,44 @@ async def groq_stt(wav):
     return (d.get("text") or "").strip()
 
 
+HALLU = ("altyazı", "abone ol", "izlediğiniz", "sonraki videoda", "subtitles", "amara.org")
+
+
+async def groq_model():
+    if CHAT.get("llm"):
+        return CHAT["llm"]
+    pick = os.environ.get("GROQ_MODEL")
+    if not pick:
+        async with ClientSession() as cs:
+            async with cs.get("https://api.groq.com/openai/v1/models",
+                              headers={"Authorization": f"Bearer {GROQ_KEY}"}) as r:
+                d = await r.json()
+                if r.status != 200:
+                    raise Exception(f"Groq modeller {r.status}: {str(d)[:150]}")
+        ids = [m["id"] for m in d.get("data", [])]
+        for p in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant",
+                  "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+            if p in ids:
+                pick = p
+                break
+        else:
+            skip = ("whisper", "guard", "tts", "playai", "orpheus", "distil")
+            ok = [i for i in ids if not any(k in i.lower() for k in skip)]
+            if not ok:
+                raise Exception("Groq hesabında uygun model bulunamadı")
+            pick = ok[0]
+    CHAT["llm"] = pick
+    CHAT["log"].append(["Model", pick])
+    return pick
+
+
 async def groq_chat(text):
     msgs = [{"role": "system", "content": CHAT["persona"]}] + CHAT["hist"][-6:]
     msgs.append({"role": "user", "content": text})
     async with ClientSession() as cs:
         async with cs.post("https://api.groq.com/openai/v1/chat/completions",
                            headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                           json={"model": "llama-3.3-70b-versatile", "messages": msgs,
+                           json={"model": await groq_model(), "messages": msgs,
                                  "max_tokens": 150, "temperature": 0.8}) as r:
             d = await r.json()
             if r.status != 200:
@@ -431,8 +464,15 @@ async def eleven_speak(text, voice, model):
 
 async def respond(pcm):
     try:
+        pcm = pcm[: len(pcm) // 2 * 2]
+        rms = audioop.rms(pcm, 2)
+        if 0 < rms < 3000:  # sessiz sesleri yükselt
+            pcm = audioop.mul(pcm, 2, min(8.0, 3000 / rms))
         text = await groq_stt(make_wav(pcm))
-        if len(text) < 3:
+        low = text.lower()
+        if len(text) < 3 or (len(text) < 80 and any(k in low for k in HALLU)):
+            if text:
+                CHAT["log"].append(["Yok sayıldı", text])
             return
         CHAT["log"].append(["Duyulan", text])
         reply = await groq_chat(text)
@@ -475,15 +515,22 @@ async def _on_frames(update):
         data = fr.frame[: len(fr.frame) // 2 * 2]
         if not data:
             continue
-        b = CHAT["bufs"].setdefault(fr.ssrc, {"pcm": bytearray(), "speech": 0.0, "sil": 0.0})
+        b = CHAT["bufs"].setdefault(fr.ssrc, {"pcm": bytearray(), "speech": 0.0,
+                                              "sil": 0.0, "pre": bytearray()})
         dur = len(data) / (2 * REC_CH * REC_RATE)
         if audioop.rms(data, 2) > VAD_THRESHOLD:
+            if not b["pcm"]:
+                b["pcm"] += b["pre"]  # konuşmanın ilk hecesi kesilmesin
+                b["pre"] = bytearray()
             b["pcm"] += data
             b["speech"] += dur
             b["sil"] = 0.0
         elif b["pcm"]:
             b["pcm"] += data
             b["sil"] += dur
+        else:
+            b["pre"] += data
+            b["pre"] = b["pre"][-(2 * REC_CH * REC_RATE * 3 // 10):]
         if b["pcm"] and (b["sil"] >= 0.9 or b["speech"] >= 20):
             seg, sp = bytes(b["pcm"]), b["speech"]
             b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
