@@ -18,6 +18,7 @@ import re
 import secrets
 import time
 import wave
+from importlib.metadata import version as _pkgver
 
 from aiohttp import ClientSession, FormData, WSMsgType, web
 from pyrogram import Client
@@ -65,7 +66,7 @@ STATE = {"playing": None, "file": None}
 MIC = {"token": None, "active": False}
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
-        "stat": {"n": 0, "rms": 0, "len": 0}}
+        "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {}}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -85,9 +86,13 @@ async def start_account(session):
     pc = PyTgCalls(c)
     if CHAT_OK:
         try:
-            @pc.on_update(fl.stream_frame(Direction.INCOMING, Device.SPEAKER))
-            async def _frames(_, update):
-                await on_frames(update)
+            @pc.on_update()
+            async def _upd(_, update):
+                name = type(update).__name__
+                CHAT["upd"][name] = CHAT["upd"].get(name, 0) + 1
+                if isinstance(update, StreamFrames):
+                    if getattr(update, "direction", Direction.INCOMING) == Direction.INCOMING:
+                        await on_frames(update)
         except Exception as e:
             print("Ses dinleyici kurulamadı:", e)
     await pc.start()
@@ -155,7 +160,7 @@ async def state(request):
                      "username": me.username or "", "bio": bio})
     return {"accounts": accs, "selected": DB.get("selected"),
             "target": DB.get("target"), "playing": STATE["playing"],
-            "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:], "stat": CHAT["stat"]}}
+            "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:], "stat": CHAT["stat"], "upd": CHAT["upd"]}}
 
 
 async def finish_login():
@@ -506,6 +511,14 @@ async def chat_start(request):
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
                 log=[], hist=[], bufs={}, busy=False, until=0.0,
                 stat={"n": 0, "rms": 0, "len": 0})
+    CHAT["upd"] = {}
+    vers = []
+    for p in ("py-tgcalls", "ntgcalls", "kurigram"):
+        try:
+            vers.append(f"{p} {_pkgver(p)}")
+        except Exception:
+            pass
+    CHAT["log"].append(["Sürüm", ", ".join(vers)])
     await acc["calls"].play(DB["target"])  # sesli sohbete katıl
     await acc["calls"].record(DB["target"], RecordStream(True, AudioQuality.HIGH))
     CHAT["on"] = True
@@ -794,7 +807,7 @@ function play(){
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
- const st=S.chat&&S.chat.stat;$('chatlog').innerHTML=(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
+ const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
  const d=await call('/api/chat/start',{persona:$('persona').value,voice:$('voice').value,model:$('model').value});
