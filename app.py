@@ -291,8 +291,8 @@ async def voices(request):
         async with cs.get("https://api.elevenlabs.io/v1/voices",
                           headers={"xi-api-key": ELEVEN_KEY}) as r:
             d = await r.json()
-            if r.status != 200:
-                raise Exception(f"ElevenLabs {r.status}: {str(d)[:200]}")
+            if r.status != 200:  # izin yoksa liste boş döner, varsayılan sesle devam
+                return {"voices": [], "default": ELEVEN_VOICE}
     return {"voices": [{"id": v["voice_id"], "name": v["name"]}
                        for v in d.get("voices", [])],
             "default": ELEVEN_VOICE}
@@ -310,6 +310,8 @@ async def tts(request):
     d = await request.json()
     text = (d.get("text") or "").strip()
     voice = d.get("voice") or ELEVEN_VOICE
+    model = d.get("model") if d.get("model") in ("eleven_v3", "eleven_multilingual_v2") \
+        else "eleven_multilingual_v2"
     if not text:
         raise Exception("Metin boş")
     if len(text) > 1500:
@@ -318,7 +320,7 @@ async def tts(request):
         async with cs.post(
                 f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128",
                 headers={"xi-api-key": ELEVEN_KEY},
-                json={"text": text, "model_id": "eleven_multilingual_v2"}) as r:
+                json={"text": text, "model_id": model}) as r:
             if r.status != 200:
                 raise Exception(f"ElevenLabs {r.status}: {(await r.text())[:200]}")
             audio = await r.read()
@@ -472,9 +474,10 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
  </div>
  <div class="card"><h2>🗣 Metni oku</h2>
   <textarea id="ttsText" rows="4" maxlength="1500" placeholder="Sesli sohbette okunacak metni yaz..."></textarea>
+  <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option></select>
   <label class="f">Ses</label><select id="voice"><option value="">Varsayılan ses</option></select>
   <button onclick="speak()">🗣 Oku</button>
-  <div class="hint">ElevenLabs ile doğal sese çevrilir ve sesli sohbette çalınır.</div>
+  <div class="hint">v3 modelinde İngilizce etiketler çalışır: [sad], [whispers], [laughs], [excited], [sighs]. Örn: [sad] Bugün çok yorgunum.</div>
  </div>
  <div class="card"><h2>🎤 Mikrofon</h2>
   <div class="hint" id="micst">Telefonun mikrofonu sesli sohbete aktarılır. Kulaklık kullan, ekran açık kalsın.</div>
@@ -597,9 +600,10 @@ async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 async function loadVoices(){
  try{const r=await fetch('/api/voices');const d=await r.json();if(d.error){$('voice').innerHTML='<option value="">'+esc(d.error)+'</option>';return}
+  if(!d.voices.length){$('voice').innerHTML='<option value="">Varsayılan ses</option>';return}
   $('voice').innerHTML=d.voices.map(v=>`<option value="${esc(v.id)}"${v.id===d.default?' selected':''}>${esc(v.name)}</option>`).join('')}catch(e){}}
 async function speak(){const t=$('ttsText').value.trim();if(!t)return toast('Önce metin yaz',false);
- toast('Ses hazırlanıyor...');const d=await call('/api/tts',{text:t,voice:$('voice').value});if(d){toast('🗣 Okunuyor');load()}}
+ toast('Ses hazırlanıyor...');const d=await call('/api/tts',{text:t,voice:$('voice').value,model:$('model').value});if(d){toast('🗣 Okunuyor');load()}}
 let mic=null;
 function micUI(on){$('micbtn').textContent=on?'⏹ Mikrofonu kapat':'🎤 Mikrofonu aç';$('micbtn').className=on?'r':'';$('micst').textContent=on?'🔴 Canlı: konuştuğun ses sesli sohbette (1-3 sn gecikme olabilir)':'Telefonun mikrofonu sesli sohbete aktarılır. Kulaklık kullan, ekran açık kalsın.'}
 async function micToggle(){
