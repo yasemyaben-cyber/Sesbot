@@ -8,19 +8,30 @@ Ortam değişkenleri:
   PORT               -> Railway otomatik verir
 """
 import asyncio
+import audioop
 import base64
 import hmac
+import io
 import json
 import os
 import re
 import secrets
 import time
+import wave
 
-from aiohttp import ClientSession, WSMsgType, web
+from aiohttp import ClientSession, FormData, WSMsgType, web
 from pyrogram import Client
 from pyrogram.errors import SessionPasswordNeeded, UserAlreadyParticipant
 from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream, VideoQuality
+
+try:  # ses kaydı için (py-tgcalls sürümüne bağlı)
+    from pytgcalls import filters as fl
+    from pytgcalls.types import Device, Direction, RecordStream, StreamFrames
+    CHAT_OK = True
+except Exception as _e:
+    print("Sohbet modu devre dışı:", _e)
+    CHAT_OK = False
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -29,6 +40,15 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", 8080))
 ELEVEN_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
 ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
+REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
+VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 500))  # konuşma algılama eşiği
+DEFAULT_PERSONA = (
+    "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
+    "Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde "
+    "[laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan."
+)
 
 MEDIA = os.path.join(DATA_DIR, "media")
 DB_FILE = os.path.join(DATA_DIR, "db.json")
@@ -43,6 +63,8 @@ ACC = {}      # key -> {"client", "calls"}
 LOGIN = {}    # bekleyen giriş
 STATE = {"playing": None, "file": None}
 MIC = {"token": None, "active": False}
+CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
+        "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -60,6 +82,13 @@ async def start_account(session):
                session_string=session, in_memory=True)
     await c.start()
     pc = PyTgCalls(c)
+    if CHAT_OK:
+        try:
+            @pc.on_update(fl.stream_frame(Direction.INCOMING, Device.SPEAKER))
+            async def _frames(_, update):
+                await on_frames(update)
+        except Exception as e:
+            print("Ses dinleyici kurulamadı:", e)
     await pc.start()
     me = await c.get_me()
     key = str(me.id)
@@ -124,7 +153,8 @@ async def state(request):
         accs.append({"key": key, "first": me.first_name or "", "last": me.last_name or "",
                      "username": me.username or "", "bio": bio})
     return {"accounts": accs, "selected": DB.get("selected"),
-            "target": DB.get("target"), "playing": STATE["playing"]}
+            "target": DB.get("target"), "playing": STATE["playing"],
+            "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:]}}
 
 
 async def finish_login():
@@ -336,6 +366,147 @@ async def tts(request):
         os.remove(old)
 
 
+def make_wav(pcm):
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(REC_CH)
+        w.setsampwidth(2)
+        w.setframerate(REC_RATE)
+        w.writeframes(pcm)
+    return bio.getvalue()
+
+
+async def groq_stt(wav):
+    fd = FormData()
+    fd.add_field("file", wav, filename="a.wav", content_type="audio/wav")
+    fd.add_field("model", "whisper-large-v3-turbo")
+    fd.add_field("language", "tr")
+    fd.add_field("response_format", "json")
+    async with ClientSession() as cs:
+        async with cs.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                           headers={"Authorization": f"Bearer {GROQ_KEY}"}, data=fd) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise Exception(f"Groq STT {r.status}: {str(d)[:150]}")
+    return (d.get("text") or "").strip()
+
+
+async def groq_chat(text):
+    msgs = [{"role": "system", "content": CHAT["persona"]}] + CHAT["hist"][-6:]
+    msgs.append({"role": "user", "content": text})
+    async with ClientSession() as cs:
+        async with cs.post("https://api.groq.com/openai/v1/chat/completions",
+                           headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                           json={"model": "llama-3.3-70b-versatile", "messages": msgs,
+                                 "max_tokens": 150, "temperature": 0.8}) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise Exception(f"Groq {r.status}: {str(d)[:150]}")
+    reply = d["choices"][0]["message"]["content"].strip()
+    CHAT["hist"] += [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
+    CHAT["hist"] = CHAT["hist"][-12:]
+    return reply
+
+
+async def eleven_speak(text, voice, model):
+    async with ClientSession() as cs:
+        async with cs.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{voice or ELEVEN_VOICE}?output_format=mp3_44100_128",
+                headers={"xi-api-key": ELEVEN_KEY},
+                json={"text": text, "model_id": model}) as r:
+            if r.status != 200:
+                raise Exception(f"ElevenLabs {r.status}: {(await r.text())[:150]}")
+            audio = await r.read()
+    path = os.path.join(MEDIA, f"chat_{int(time.time() * 1000)}.mp3")
+    with open(path, "wb") as f:
+        f.write(audio)
+    return path, len(audio) / 16000  # mp3 128kbps ~ 16000 bayt/sn
+
+
+async def respond(pcm):
+    try:
+        text = await groq_stt(make_wav(pcm))
+        if len(text) < 3:
+            return
+        CHAT["log"].append(["Duyulan", text])
+        reply = await groq_chat(text)
+        CHAT["log"].append(["Cevap", reply])
+        path, secs = await eleven_speak(reply, CHAT["voice"], CHAT["model"])
+        key, acc = current()
+        stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                             video_flags=MediaStream.Flags.IGNORE)
+        await acc["calls"].play(DB["target"], stream)
+        CHAT["until"] = time.time() + secs + 1.0  # konuşurken dinleme
+        old, STATE["file"] = STATE["file"], path
+        if old and old != path and os.path.exists(old):
+            os.remove(old)
+    except Exception as e:
+        CHAT["log"].append(["Hata", f"{type(e).__name__}: {e}"[:200]])
+    finally:
+        CHAT["log"] = CHAT["log"][-20:]
+        CHAT["busy"] = False
+
+
+async def on_frames(update):
+    if not CHAT["on"] or CHAT["busy"] or time.time() < CHAT["until"]:
+        return
+    for fr in getattr(update, "frames", []):
+        data = fr.frame[: len(fr.frame) // 2 * 2]
+        if not data:
+            continue
+        b = CHAT["bufs"].setdefault(fr.ssrc, {"pcm": bytearray(), "speech": 0.0, "sil": 0.0})
+        dur = len(data) / (2 * REC_CH * REC_RATE)
+        if audioop.rms(data, 2) > VAD_THRESHOLD:
+            b["pcm"] += data
+            b["speech"] += dur
+            b["sil"] = 0.0
+        elif b["pcm"]:
+            b["pcm"] += data
+            b["sil"] += dur
+        if b["pcm"] and (b["sil"] >= 0.9 or b["speech"] >= 20):
+            seg, sp = bytes(b["pcm"]), b["speech"]
+            b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
+            if sp >= 0.6 and not CHAT["busy"]:
+                CHAT["busy"] = True
+                asyncio.ensure_future(respond(seg))
+
+
+@api
+async def chat_start(request):
+    if not CHAT_OK:
+        raise Exception("Bu py-tgcalls sürümü ses kaydını desteklemiyor")
+    if not GROQ_KEY:
+        raise Exception("GROQ_API_KEY ayarlı değil")
+    if not ELEVEN_KEY:
+        raise Exception("ELEVENLABS_API_KEY ayarlı değil")
+    key, acc = current()
+    if not acc:
+        raise Exception("Önce hesap ekle")
+    if not DB.get("target"):
+        raise Exception("Önce hedef grubu seç")
+    d = await request.json()
+    CHAT.update(voice=d.get("voice") or None,
+                model=d.get("model") if d.get("model") in ("eleven_v3", "eleven_multilingual_v2") else "eleven_v3",
+                persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
+                log=[], hist=[], bufs={}, busy=False, until=0.0)
+    await acc["calls"].play(DB["target"])  # sesli sohbete katıl
+    await acc["calls"].record(DB["target"], RecordStream(True, AudioQuality.HIGH))
+    CHAT["on"] = True
+    STATE["playing"] = key
+
+
+@api
+async def chat_stop(request):
+    CHAT["on"] = False
+    key = STATE["playing"]
+    if key in ACC:
+        try:
+            await ACC[key]["calls"].leave_call(DB["target"])
+        except Exception:
+            pass
+    STATE["playing"] = None
+
+
 @api
 async def mic_start(request):
     key, acc = current()
@@ -479,6 +650,13 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
   <button onclick="speak()">🗣 Oku</button>
   <div class="hint">v3 modelinde İngilizce etiketler çalışır: [sad], [whispers], [laughs], [excited], [sighs]. Örn: [sad] Bugün çok yorgunum.</div>
  </div>
+ <div class="card"><h2>🤖 Sohbet modu</h2>
+  <div class="hint">Sesli sohbette sana cevap verir: dinler, anlar, ElevenLabs sesiyle konuşur. Model ve ses yukarıdaki "Metni oku" kartından seçilir.</div>
+  <label class="f">Karakter / talimat</label>
+  <textarea id="persona" rows="4" maxlength="800">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde [laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan.</textarea>
+  <button id="chatbtn" onclick="chatToggle()">🤖 Sohbeti başlat</button>
+  <div id="chatlog" class="hint"></div>
+ </div>
  <div class="card"><h2>🎤 Mikrofon</h2>
   <div class="hint" id="micst">Telefonun mikrofonu sesli sohbete aktarılır. Kulaklık kullan, ekran açık kalsın.</div>
   <button id="micbtn" onclick="micToggle()">🎤 Mikrofonu aç</button>
@@ -544,7 +722,7 @@ function render(){
  <span class="chip">👤 <b>${esc(act?nm(act):'hesap yok')}</b></span>
  <span class="chip ${S.playing?'on':''}">${S.playing?'🟢 Sesli sohbette':'⚪ Boşta'}</span>`;
  $('curT').textContent=S.target||'seçilmedi';
- renderAccs()}
+ renderAccs();renderChat()}
 
 function renderAccs(){
  const el=$('accs');
@@ -598,6 +776,13 @@ function play(){
  x.send(fd)}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
+function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
+ $('chatlog').innerHTML=(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
+async function chatToggle(){
+ if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
+ const d=await call('/api/chat/start',{persona:$('persona').value,voice:$('voice').value,model:$('model').value});
+ if(d){toast('🤖 Dinliyor, konuşabilirsin');load()}}
+setInterval(async()=>{if(!(S.chat&&S.chat.on))return;try{const r=await fetch('/api/state');const d=await r.json();if(!d.error){S.chat=d.chat;renderChat()}}catch(e){}},3000);
 async function loadVoices(){
  try{const r=await fetch('/api/voices');const d=await r.json();if(d.error){$('voice').innerHTML='<option value="">'+esc(d.error)+'</option>';return}
   if(!d.voices.length){$('voice').innerHTML='<option value="">Varsayılan ses</option>';return}
@@ -653,6 +838,8 @@ app.add_routes([
     web.post("/api/target", target),
     web.post("/api/play", play),
     web.post("/api/join", joinvc),
+    web.post("/api/chat/start", chat_start),
+    web.post("/api/chat/stop", chat_stop),
     web.get("/api/voices", voices),
     web.post("/api/tts", tts),
     web.post("/api/mic/start", mic_start),
