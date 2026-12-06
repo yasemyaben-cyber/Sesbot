@@ -16,7 +16,7 @@ import re
 import secrets
 import time
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientSession, WSMsgType, web
 from pyrogram import Client
 from pyrogram.errors import SessionPasswordNeeded, UserAlreadyParticipant
 from pytgcalls import PyTgCalls
@@ -27,6 +27,8 @@ API_HASH = os.environ["API_HASH"]
 PASSWORD = os.environ["PANEL_PASSWORD"]
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", 8080))
+ELEVEN_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
+ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
 
 MEDIA = os.path.join(DATA_DIR, "media")
 DB_FILE = os.path.join(DATA_DIR, "db.json")
@@ -282,6 +284,57 @@ async def joinvc(request):
 
 
 @api
+async def voices(request):
+    if not ELEVEN_KEY:
+        raise Exception("ELEVENLABS_API_KEY ayarlı değil")
+    async with ClientSession() as cs:
+        async with cs.get("https://api.elevenlabs.io/v1/voices",
+                          headers={"xi-api-key": ELEVEN_KEY}) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise Exception(f"ElevenLabs {r.status}: {str(d)[:200]}")
+    return {"voices": [{"id": v["voice_id"], "name": v["name"]}
+                       for v in d.get("voices", [])],
+            "default": ELEVEN_VOICE}
+
+
+@api
+async def tts(request):
+    key, acc = current()
+    if not acc:
+        raise Exception("Önce hesap ekle")
+    if not DB.get("target"):
+        raise Exception("Önce hedef grubu seç")
+    if not ELEVEN_KEY:
+        raise Exception("ELEVENLABS_API_KEY ayarlı değil")
+    d = await request.json()
+    text = (d.get("text") or "").strip()
+    voice = d.get("voice") or ELEVEN_VOICE
+    if not text:
+        raise Exception("Metin boş")
+    if len(text) > 1500:
+        raise Exception("Metin en fazla 1500 karakter olabilir")
+    async with ClientSession() as cs:
+        async with cs.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128",
+                headers={"xi-api-key": ELEVEN_KEY},
+                json={"text": text, "model_id": "eleven_multilingual_v2"}) as r:
+            if r.status != 200:
+                raise Exception(f"ElevenLabs {r.status}: {(await r.text())[:200]}")
+            audio = await r.read()
+    path = os.path.join(MEDIA, f"tts_{int(time.time())}.mp3")
+    with open(path, "wb") as f:
+        f.write(audio)
+    stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                         video_flags=MediaStream.Flags.IGNORE)
+    await acc["calls"].play(DB["target"], stream)
+    STATE["playing"] = key
+    old, STATE["file"] = STATE["file"], path
+    if old and old != path and os.path.exists(old):
+        os.remove(old)
+
+
+@api
 async def mic_start(request):
     key, acc = current()
     if not acc:
@@ -385,7 +438,7 @@ h1{margin:0 0 8px;font-size:20px}
 main{padding:8px 14px}.tab{display:none}.tab.act{display:block}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:14px;margin-bottom:12px}
 .card h2{margin:0 0 10px;font-size:16px}.hint{color:var(--mu);font-size:13px;margin:6px 0}
-input,select{width:100%;padding:12px;border-radius:12px;border:1px solid var(--bd);background:var(--in);color:var(--tx);font:inherit;margin:4px 0}
+input,select,textarea{width:100%;padding:12px;border-radius:12px;border:1px solid var(--bd);background:var(--in);color:var(--tx);font:inherit;margin:4px 0}
 label.f{display:block;color:var(--mu);font-size:12px;margin-top:8px}
 button{font:inherit;border:0;border-radius:12px;padding:12px 14px;cursor:pointer;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;width:100%;margin:4px 0;font-weight:600}
 button.g{background:var(--in);color:var(--tx);border:1px solid var(--bd)}button.r{background:var(--er)}
@@ -416,6 +469,12 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
   <label class="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()">📁 Dosya seç<b id="fname"></b></label>
   <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
   <button onclick="play()">▶️ Sesli sohbette oynat</button>
+ </div>
+ <div class="card"><h2>🗣 Metni oku</h2>
+  <textarea id="ttsText" rows="4" maxlength="1500" placeholder="Sesli sohbette okunacak metni yaz..."></textarea>
+  <label class="f">Ses</label><select id="voice"><option value="">Varsayılan ses</option></select>
+  <button onclick="speak()">🗣 Oku</button>
+  <div class="hint">ElevenLabs ile doğal sese çevrilir ve sesli sohbette çalınır.</div>
  </div>
  <div class="card"><h2>🎤 Mikrofon</h2>
   <div class="hint" id="micst">Telefonun mikrofonu sesli sohbete aktarılır. Kulaklık kullan, ekran açık kalsın.</div>
@@ -536,6 +595,11 @@ function play(){
  x.send(fd)}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
+async function loadVoices(){
+ try{const r=await fetch('/api/voices');const d=await r.json();if(d.error){$('voice').innerHTML='<option value="">'+esc(d.error)+'</option>';return}
+  $('voice').innerHTML=d.voices.map(v=>`<option value="${esc(v.id)}"${v.id===d.default?' selected':''}>${esc(v.name)}</option>`).join('')}catch(e){}}
+async function speak(){const t=$('ttsText').value.trim();if(!t)return toast('Önce metin yaz',false);
+ toast('Ses hazırlanıyor...');const d=await call('/api/tts',{text:t,voice:$('voice').value});if(d){toast('🗣 Okunuyor');load()}}
 let mic=null;
 function micUI(on){$('micbtn').textContent=on?'⏹ Mikrofonu kapat':'🎤 Mikrofonu aç';$('micbtn').className=on?'r':'';$('micst').textContent=on?'🔴 Canlı: konuştuğun ses sesli sohbette (1-3 sn gecikme olabilir)':'Telefonun mikrofonu sesli sohbete aktarılır. Kulaklık kullan, ekran açık kalsın.'}
 async function micToggle(){
@@ -552,7 +616,7 @@ async function micToggle(){
   rec=new MediaRecorder(st,o);rec.ondataavailable=e=>{if(e.data.size&&ws.readyState===1)ws.send(e.data)};rec.start(100);micUI(true);load()};
  ws.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.error){toast(m.error,false);stop()}}catch(x){}};
  ws.onclose=stop;ws.onerror=stop}
-setStep(1);load();
+setStep(1);load();loadVoices();
 </script></body></html>
 """
 
@@ -585,6 +649,8 @@ app.add_routes([
     web.post("/api/target", target),
     web.post("/api/play", play),
     web.post("/api/join", joinvc),
+    web.get("/api/voices", voices),
+    web.post("/api/tts", tts),
     web.post("/api/mic/start", mic_start),
     web.get("/ws/mic", mic_ws),
     web.post("/api/ctl", ctl),
