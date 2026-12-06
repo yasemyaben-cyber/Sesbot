@@ -64,7 +64,8 @@ LOGIN = {}    # bekleyen giriş
 STATE = {"playing": None, "file": None}
 MIC = {"token": None, "active": False}
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
-        "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0}
+        "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
+        "stat": {"n": 0, "rms": 0, "len": 0}}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -154,7 +155,7 @@ async def state(request):
                      "username": me.username or "", "bio": bio})
     return {"accounts": accs, "selected": DB.get("selected"),
             "target": DB.get("target"), "playing": STATE["playing"],
-            "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:]}}
+            "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:], "stat": CHAT["stat"]}}
 
 
 async def finish_login():
@@ -448,6 +449,21 @@ async def respond(pcm):
 
 
 async def on_frames(update):
+    try:
+        await _on_frames(update)
+    except Exception as e:
+        CHAT["log"].append(["Hata", f"dinleyici: {type(e).__name__}: {e}"[:200]])
+        CHAT["log"] = CHAT["log"][-20:]
+
+
+async def _on_frames(update):
+    if CHAT["on"]:  # tanı bilgisi: ses geliyor mu, seviyesi ne?
+        for fr in getattr(update, "frames", []):
+            d = fr.frame[: len(fr.frame) // 2 * 2]
+            CHAT["stat"]["n"] += 1
+            CHAT["stat"]["len"] = len(fr.frame)
+            if d:
+                CHAT["stat"]["rms"] = max(audioop.rms(d, 2), CHAT["stat"]["rms"] // 2)
     if not CHAT["on"] or CHAT["busy"] or time.time() < CHAT["until"]:
         return
     for fr in getattr(update, "frames", []):
@@ -488,7 +504,8 @@ async def chat_start(request):
     CHAT.update(voice=d.get("voice") or None,
                 model=d.get("model") if d.get("model") in ("eleven_v3", "eleven_multilingual_v2") else "eleven_v3",
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
-                log=[], hist=[], bufs={}, busy=False, until=0.0)
+                log=[], hist=[], bufs={}, busy=False, until=0.0,
+                stat={"n": 0, "rms": 0, "len": 0})
     await acc["calls"].play(DB["target"])  # sesli sohbete katıl
     await acc["calls"].record(DB["target"], RecordStream(True, AudioQuality.HIGH))
     CHAT["on"] = True
@@ -777,7 +794,7 @@ function play(){
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
- $('chatlog').innerHTML=(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
+ const st=S.chat&&S.chat.stat;$('chatlog').innerHTML=(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
  const d=await call('/api/chat/start',{persona:$('persona').value,voice:$('voice').value,model:$('model').value});
