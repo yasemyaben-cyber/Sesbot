@@ -308,16 +308,20 @@ async def mic_ws(request):
             os.remove(FIFO)
         os.mkfifo(FIFO)
         stream = MediaStream(FIFO, audio_parameters=AudioQuality.HIGH,
+                             audio_flags=MediaStream.Flags.REQUIRED,
                              video_flags=MediaStream.Flags.IGNORE)
-        open_f = loop.run_in_executor(None, os.open, FIFO, os.O_WRONLY)
+        # O_RDWR: okuyucu geçici kapansa bile BrokenPipe olmaz
+        fd = os.open(FIFO, os.O_RDWR | os.O_NONBLOCK)
         play_t = asyncio.ensure_future(acc["calls"].play(DB["target"], stream))
-        fd = await asyncio.wait_for(open_f, 30)
-        if play_t.done() and play_t.exception():
-            raise play_t.exception()
         STATE["playing"] = key
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
-                await loop.run_in_executor(None, os.write, fd, msg.data)
+                if play_t.done() and not play_t.cancelled() and play_t.exception():
+                    raise play_t.exception()
+                try:
+                    os.write(fd, msg.data)
+                except BlockingIOError:
+                    pass  # tampon dolu: bu parçayı atla
             elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                 break
     except Exception as e:
