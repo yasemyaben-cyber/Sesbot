@@ -45,7 +45,10 @@ ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
-VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))  # konuşma algılama eşiği
+VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
+VAD_SIL = float(os.environ.get("VAD_SIL", 0.6))             # bu kadar sessizlikte cevap başlar
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
+MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")  # konuşma algılama eşiği
 DEFAULT_PERSONA = (
     "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
     "Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde "
@@ -68,7 +71,7 @@ MIC = {"token": None, "active": False}
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
         "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {},
-        "ch": REC_CH, "chk": False}
+        "ch": REC_CH, "chk": False, "hint": ""}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -348,7 +351,7 @@ async def tts(request):
     d = await request.json()
     text = (d.get("text") or "").strip()
     voice = d.get("voice") or ELEVEN_VOICE
-    model = d.get("model") if d.get("model") in ("eleven_v3", "eleven_multilingual_v2") \
+    model = d.get("model") if d.get("model") in MODELS \
         else "eleven_multilingual_v2"
     if not text:
         raise Exception("Metin boş")
@@ -400,11 +403,11 @@ def make_wav(pcm):
 async def groq_stt(wav):
     fd = FormData()
     fd.add_field("file", wav, filename="a.wav", content_type="audio/wav")
-    fd.add_field("model", "whisper-large-v3-turbo")
+    fd.add_field("model", WHISPER_MODEL)
     fd.add_field("language", "tr")
     fd.add_field("response_format", "json")
     fd.add_field("temperature", "0")
-    fd.add_field("prompt", "Türkçe günlük sohbet.")
+    fd.add_field("prompt", ("Türkçe günlük sohbet. " + CHAT["hint"])[:400])
     async with ClientSession() as cs:
         async with cs.post("https://api.groq.com/openai/v1/audio/transcriptions",
                            headers={"Authorization": f"Bearer {GROQ_KEY}"}, data=fd) as r:
@@ -488,7 +491,9 @@ async def respond(pcm):
         rms = audioop.rms(pcm, 2)
         if 0 < rms < 3000:  # sessiz sesleri yükselt
             pcm = audioop.mul(pcm, 2, min(8.0, 3000 / rms))
+        t0 = time.time()
         text = await groq_stt(make_wav(pcm))
+        t1 = time.time()
         low = text.lower()
         if len(text) < 3 or (len(text) < 80 and any(k in low for k in HALLU)):
             if text:
@@ -496,12 +501,16 @@ async def respond(pcm):
             return
         CHAT["log"].append(["Duyulan", text])
         reply = await groq_chat(text)
+        t2 = time.time()
         CHAT["log"].append(["Cevap", reply])
         path, secs = await eleven_speak(reply, CHAT["voice"], CHAT["model"])
+        t3 = time.time()
         key, acc = current()
         stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
                              video_flags=MediaStream.Flags.IGNORE)
         await acc["calls"].play(DB["target"], stream)
+        t4 = time.time()
+        CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • ses üretme {t3-t2:.1f}s • oynatma {t4-t3:.1f}s"])
         CHAT["until"] = time.time() + secs + 1.0  # konuşurken dinleme
         old, STATE["file"] = STATE["file"], path
         if old and old != path and os.path.exists(old):
@@ -556,7 +565,7 @@ async def _on_frames(update):
         else:
             b["pre"] += data
             b["pre"] = b["pre"][-(2 * CHAT["ch"] * REC_RATE * 3 // 10):]
-        if b["pcm"] and (b["sil"] >= 0.9 or b["speech"] >= 20):
+        if b["pcm"] and (b["sil"] >= VAD_SIL or b["speech"] >= 20):
             seg, sp = bytes(b["pcm"]), b["speech"]
             b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
             if sp >= 0.6 and not CHAT["busy"]:
@@ -579,10 +588,11 @@ async def chat_start(request):
         raise Exception("Önce hedef grubu seç")
     d = await request.json()
     CHAT.update(voice=d.get("voice") or None,
-                model=d.get("model") if d.get("model") in ("eleven_v3", "eleven_multilingual_v2") else "eleven_v3",
+                model=d.get("model") if d.get("model") in MODELS else "eleven_v3",
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
                 log=[], hist=[], bufs={}, busy=False, until=0.0,
-                stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False)
+                stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False,
+                hint=(d.get("hint") or "")[:200])
     CHAT["upd"] = {}
     vers = []
     for p in ("py-tgcalls", "ntgcalls", "kurigram"):
@@ -747,7 +757,7 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
  </div>
  <div class="card"><h2>🗣 Metni oku</h2>
   <textarea id="ttsText" rows="4" maxlength="1500" placeholder="Sesli sohbette okunacak metni yaz..."></textarea>
-  <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option></select>
+  <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option><option value="eleven_flash_v2_5">Hızlı (en az gecikme, etiket yok)</option></select>
   <label class="f">Ses</label><select id="voice"><option value="">Varsayılan ses</option></select>
   <button onclick="speak()">🗣 Oku</button>
   <div class="hint">v3 modelinde İngilizce etiketler çalışır: [sad], [whispers], [laughs], [excited], [sighs]. Örn: [sad] Bugün çok yorgunum.</div>
@@ -756,6 +766,8 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
   <div class="hint">Sesli sohbette sana cevap verir: dinler, anlar, ElevenLabs sesiyle konuşur. Model ve ses yukarıdaki "Metni oku" kartından seçilir.</div>
   <label class="f">Karakter / talimat</label>
   <textarea id="persona" rows="4" maxlength="800">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde [laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan.</textarea>
+  <label class="f">Sık geçen isim / kelimeler (daha doğru anlaması için)</label>
+  <input id="hint" placeholder="Örn: Aylin, Zeynep, Telegram">
   <button id="chatbtn" onclick="chatToggle()">🤖 Sohbeti başlat</button>
   <div id="chatlog" class="hint"></div>
  </div>
@@ -882,7 +894,7 @@ function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'�
  const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
- const d=await call('/api/chat/start',{persona:$('persona').value,voice:$('voice').value,model:$('model').value});
+ const d=await call('/api/chat/start',{persona:$('persona').value,hint:$('hint').value,voice:$('voice').value,model:$('model').value});
  if(d){toast('🤖 Dinliyor, konuşabilirsin');load()}}
 setInterval(async()=>{if(!(S.chat&&S.chat.on))return;try{const r=await fetch('/api/state');const d=await r.json();if(!d.error){S.chat=d.chat;renderChat()}}catch(e){}},3000);
 async function loadVoices(){
