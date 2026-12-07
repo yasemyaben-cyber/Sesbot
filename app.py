@@ -44,13 +44,12 @@ PORT = int(os.environ.get("PORT", 8080))
 ELEVEN_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
 ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
 VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
 VAD_SIL = float(os.environ.get("VAD_SIL", 0.6))             # bu kadar sessizlikte cevap başlar
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
-MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5", "gemini")  # konuşma algılama eşiği
+MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")  # konuşma algılama eşiği
 DEFAULT_PERSONA = (
     "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
     "Türkçe konuş, en fazla 1 kısa cümle kur (en çok 15 kelime). Cevabında uygun yerlerde "
@@ -74,7 +73,7 @@ TTS_LOCK = asyncio.Lock()
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
         "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {},
-        "ch": REC_CH, "chk": False, "hint": "", "gvoice": "Kore",
+        "ch": REC_CH, "chk": False, "hint": "",
         "last_reply": "", "last_text": "", "last_t": 0.0}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
@@ -350,8 +349,8 @@ async def tts(request):
         raise Exception("Önce hesap ekle")
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
-    if not (ELEVEN_KEY or GEMINI_KEY):
-        raise Exception("ELEVENLABS_API_KEY veya GEMINI_API_KEY ayarlı değil")
+    if not ELEVEN_KEY:
+        raise Exception("ELEVENLABS_API_KEY ayarlı değil")
     d = await request.json()
     text = (d.get("text") or "").strip()
     voice = d.get("voice") or ELEVEN_VOICE
@@ -364,7 +363,7 @@ async def tts(request):
         raise Exception("Önceki ses hâlâ hazırlanıyor, bekle")
     async with TTS_LOCK:  # aynı anda tek okuma: üst üste tıklama tekrar çalma yapmasın
         t0 = time.time()
-        path, secs, via = await speak(text, voice, model, d.get("gvoice") or "Kore")
+        path, secs, via = await speak(text, voice, model)
         sn = round(time.time() - t0, 1)
         stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
                              video_flags=MediaStream.Flags.IGNORE)
@@ -484,83 +483,10 @@ async def eleven_speak(text, voice, model):
     return path, len(audio) / 16000  # mp3 128kbps ~ 16000 bayt/sn
 
 
-GEM = {}
-GEMINI_STYLE = {"excited": "excitedly", "sad": "sadly", "laughs": "with a laugh",
-                "whispers": "in a whisper", "sighs": "with a sigh",
-                "cheerfully": "cheerfully", "shouts": "loudly", "sings": "in a singing tone"}
-
-
-async def gemini_tts_model():
-    if GEM.get("model"):
-        return GEM["model"]
-    pick = os.environ.get("GEMINI_TTS_MODEL")
-    if not pick:
-        async with ClientSession() as cs:
-            async with cs.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
-                              headers={"x-goog-api-key": GEMINI_KEY}) as r:
-                d = await r.json()
-                if r.status != 200:
-                    raise Exception(f"Gemini modeller {r.status}: {str(d)[:150]}")
-        names = [m["name"].split("/")[-1] for m in d.get("models", [])
-                 if "tts" in m["name"] and "generateContent" in m.get("supportedGenerationMethods", [])]
-        if not names:
-            raise Exception("Gemini hesabında ses (TTS) modeli bulunamadı")
-        names.sort(key=lambda n: ("flash" not in n, n))
-        pick = names[0]
-    GEM["model"] = pick
-    return pick
-
-
-async def gemini_speak(text, voice):
-    if not GEMINI_KEY:
-        raise Exception("GEMINI_API_KEY ayarlı değil")
-    tags = [t.lower().strip() for t in re.findall(r"\[([a-zA-Z ]+)\]", text)]
-    clean = re.sub(r"\s+", " ", re.sub(r"\[[a-zA-Z ]+\]", "", text)).strip()
-    if not clean:
-        raise Exception("Okunacak metin yok")
-    style = next((GEMINI_STYLE[t] for t in tags if t in GEMINI_STYLE), None)
-    prompt = f"Say {style}: {clean}" if style else clean
-    model = await gemini_tts_model()
-    body = {"contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseModalities": ["AUDIO"],
-                                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {
-                                     "voiceName": voice or "Kore"}}}}}
-    async with ClientSession() as cs:
-        async with cs.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                           headers={"x-goog-api-key": GEMINI_KEY}, json=body) as r:
-            d = await r.json()
-            if r.status != 200:
-                raise Exception(f"Gemini {r.status}: {str(d)[:200]}")
-    try:
-        part = d["candidates"][0]["content"]["parts"][0]["inlineData"]
-    except Exception:
-        raise Exception("Gemini ses döndürmedi, tekrar dene")
-    pcm = base64.b64decode(part["data"])
-    m = re.search(r"rate=(\d+)", part.get("mimeType", ""))
-    rate = int(m.group(1)) if m else 24000
-    path = os.path.join(MEDIA, f"gem_{int(time.time() * 1000)}.wav")
-    with wave.open(path, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(pcm)
-    return path, len(pcm) / (rate * 2)
-
-
-async def speak(text, voice, model, gvoice):
-    """(dosya, süre, kaynak) döndürür. ElevenLabs olmazsa Gemini'ye düşer."""
-    if model == "gemini" or not ELEVEN_KEY:
-        p, secs = await gemini_speak(text, gvoice)
-        return p, secs, "gemini"
-    try:
-        p, secs = await eleven_speak(text, voice, model)
-        return p, secs, "elevenlabs"
-    except Exception as e:
-        if not GEMINI_KEY:
-            raise
-        CHAT["log"].append(["Uyarı", f"ElevenLabs olmadı, Gemini ile devam: {str(e)[:90]}"])
-        p, secs = await gemini_speak(text, gvoice)
-        return p, secs, "gemini"
+async def speak(text, voice, model):
+    """(dosya, süre, kaynak) döndürür."""
+    p, secs = await eleven_speak(text, voice, model)
+    return p, secs, "elevenlabs"
 
 
 STOP_RE = re.compile(r"\b(sus|kes|dur|sessiz|yeter|kapat)\b")
@@ -611,7 +537,7 @@ async def respond(pcm, playing=False):
         t2 = time.time()
         CHAT["last_reply"] = _norm(re.sub(r"\[[a-zA-Z ]+\]", "", reply))
         CHAT["log"].append(["Cevap", reply])
-        path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"], CHAT["gvoice"])
+        path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"])
         t3 = time.time()
         key, acc = current()
         stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
@@ -692,8 +618,8 @@ async def chat_start(request):
         raise Exception("Bu py-tgcalls sürümü ses kaydını desteklemiyor")
     if not GROQ_KEY:
         raise Exception("GROQ_API_KEY ayarlı değil")
-    if not (ELEVEN_KEY or GEMINI_KEY):
-        raise Exception("ELEVENLABS_API_KEY veya GEMINI_API_KEY ayarlı değil")
+    if not ELEVEN_KEY:
+        raise Exception("ELEVENLABS_API_KEY ayarlı değil")
     key, acc = current()
     if not acc:
         raise Exception("Önce hesap ekle")
@@ -705,7 +631,7 @@ async def chat_start(request):
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
                 log=[], hist=[], bufs={}, busy=False, until=0.0,
                 stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False,
-                hint=(d.get("hint") or "")[:200], gvoice=d.get("gvoice") or "Kore",
+                hint=(d.get("hint") or "")[:200],
                 last_reply="", last_text="", last_t=0.0)
     CHAT["upd"] = {}
     vers = []
@@ -871,8 +797,7 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
  </div>
  <div class="card"><h2>🗣 Metni oku</h2>
   <textarea id="ttsText" rows="4" maxlength="1500" placeholder="Sesli sohbette okunacak metni yaz..."></textarea>
-  <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option><option value="eleven_flash_v2_5">Hızlı (en az gecikme, etiket yok)</option><option value="gemini">Gemini (ElevenLabs gerekmez)</option></select>
-  <label class="f">Gemini sesi (Gemini modelinde)</label><select id="gvoice"><option>Kore</option><option>Zephyr</option><option>Leda</option><option>Aoede</option><option>Puck</option><option>Charon</option><option>Fenrir</option><option>Orus</option></select>
+  <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option><option value="eleven_flash_v2_5">Hızlı (en az gecikme, etiket yok)</option></select>
   <label class="f">ElevenLabs sesi</label><select id="voice"><option value="">Varsayılan ses</option></select>
   <button onclick="speak()">🗣 Oku</button>
   <div class="hint">v3 modelinde İngilizce etiketler çalışır: [sad], [whispers], [laughs], [excited], [sighs]. Örn: [sad] Bugün çok yorgunum.</div>
@@ -1009,7 +934,7 @@ function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'�
  const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
- const d=await call('/api/chat/start',{persona:$('persona').value,hint:$('hint').value,voice:$('voice').value,gvoice:$('gvoice').value,model:$('model').value});
+ const d=await call('/api/chat/start',{persona:$('persona').value,hint:$('hint').value,voice:$('voice').value,model:$('model').value});
  if(d){toast('🤖 Dinliyor, konuşabilirsin');load()}}
 setInterval(async()=>{if(!(S.chat&&S.chat.on))return;try{const r=await fetch('/api/state');const d=await r.json();if(!d.error){S.chat=d.chat;renderChat()}}catch(e){}},3000);
 async function loadVoices(){
@@ -1020,7 +945,7 @@ let speaking=false;
 async function speak(){const t=$('ttsText').value.trim();if(!t)return toast('Önce metin yaz',false);
  if(speaking)return toast('Ses hazırlanıyor, tekrar basma, bekle',false);
  speaking=true;toast('Ses hazırlanıyor, tekrar basma...');
- try{const d=await call('/api/tts',{text:t,voice:$('voice').value,gvoice:$('gvoice').value,model:$('model').value});
+ try{const d=await call('/api/tts',{text:t,voice:$('voice').value,model:$('model').value});
   if(d){toast('🗣 Okunuyor ('+d.via+', '+d.sn+' sn\'de hazırlandı)');load()}}
  finally{speaking=false}}
 let mic=null;
