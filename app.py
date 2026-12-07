@@ -368,6 +368,282 @@ async def tts(request):
     return {"via": via}
 
 
+def looks_stereo(data):
+    """Gelen parça aslında aynı iki kanalın üst üste binmiş hali mi?"""
+    a = array.array("h", data[: len(data) // 4 * 4])
+    L, R = a[0::2], a[1::2]
+    if not L:
+        return False
+    mean = sum(abs(x) for x in L) / len(L)
+    if mean < 100:
+        return False
+    diff = sum(abs(x - y) for x, y in zip(L, R)) / len(L)
+    return diff < mean * 0.002
+
+
+def make_wav(pcm):
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(CHAT["ch"])
+        w.setsampwidth(2)
+        w.setframerate(REC_RATE)
+        w.writeframes(pcm)
+    return bio.getvalue()
+
+
+async def groq_stt(wav):
+    fd = FormData()
+    fd.add_field("file", wav, filename="a.wav", content_type="audio/wav")
+    fd.add_field("model", WHISPER_MODEL)
+    fd.add_field("language", "tr")
+    fd.add_field("response_format", "json")
+    fd.add_field("temperature", "0")
+    fd.add_field("prompt", ("Türkçe günlük sohbet. " + CHAT["hint"])[:400])
+    async with ClientSession() as cs:
+        async with cs.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                           headers={"Authorization": f"Bearer {GROQ_KEY}"}, data=fd) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise Exception(f"Groq STT {r.status}: {str(d)[:150]}")
+    return (d.get("text") or "").strip()
+
+
+HALLU = ("altyazı", "abone ol", "izlediğiniz", "sonraki videoda", "subtitles", "amara.org")
+
+
+async def groq_model():
+    if CHAT.get("llm"):
+        return CHAT["llm"]
+    pick = os.environ.get("GROQ_MODEL")
+    if not pick:
+        async with ClientSession() as cs:
+            async with cs.get("https://api.groq.com/openai/v1/models",
+                              headers={"Authorization": f"Bearer {GROQ_KEY}"}) as r:
+                d = await r.json()
+                if r.status != 200:
+                    raise Exception(f"Groq modeller {r.status}: {str(d)[:150]}")
+        ids = [m["id"] for m in d.get("data", [])]
+        for p in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant",
+                  "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+            if p in ids:
+                pick = p
+                break
+        else:
+            skip = ("whisper", "guard", "tts", "playai", "orpheus", "distil")
+            ok = [i for i in ids if not any(k in i.lower() for k in skip)]
+            if not ok:
+                raise Exception("Groq hesabında uygun model bulunamadı")
+            pick = ok[0]
+    CHAT["llm"] = pick
+    CHAT["log"].append(["Model", pick])
+    return pick
+
+
+async def groq_chat(text):
+    msgs = [{"role": "system", "content": CHAT["persona"]}] + CHAT["hist"][-6:]
+    msgs.append({"role": "user", "content": text})
+    model = await groq_model()
+    extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
+    async with ClientSession() as cs:
+        async with cs.post("https://api.groq.com/openai/v1/chat/completions",
+                           headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                           json={"model": model, "messages": msgs,
+                                 "max_tokens": 700, "temperature": 0.8, **extra}) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise Exception(f"Groq {r.status}: {str(d)[:150]}")
+    reply = (d["choices"][0]["message"].get("content") or "").strip()
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S).strip()
+    if not reply:
+        raise Exception(f"{model} boş cevap döndürdü")
+    CHAT["hist"] += [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
+    CHAT["hist"] = CHAT["hist"][-12:]
+    return reply
+
+
+async def eleven_speak(text, voice, model):
+    async with ClientSession() as cs:
+        async with cs.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{voice or ELEVEN_VOICE}?output_format=mp3_44100_128",
+                headers={"xi-api-key": ELEVEN_KEY},
+                json={"text": text, "model_id": model}) as r:
+            if r.status != 200:
+                raise Exception(f"ElevenLabs {r.status}: {(await r.text())[:150]}")
+            audio = await r.read()
+    path = os.path.join(MEDIA, f"chat_{int(time.time() * 1000)}.mp3")
+    with open(path, "wb") as f:
+        f.write(audio)
+    return path, len(audio) / 16000  # mp3 128kbps ~ 16000 bayt/sn
+
+
+GEM = {}
+GEMINI_STYLE = {"excited": "excitedly", "sad": "sadly", "laughs": "with a laugh",
+                "whispers": "in a whisper", "sighs": "with a sigh",
+                "cheerfully": "cheerfully", "shouts": "loudly", "sings": "in a singing tone"}
+
+
+async def gemini_tts_model():
+    if GEM.get("model"):
+        return GEM["model"]
+    pick = os.environ.get("GEMINI_TTS_MODEL")
+    if not pick:
+        async with ClientSession() as cs:
+            async with cs.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                              headers={"x-goog-api-key": GEMINI_KEY}) as r:
+                d = await r.json()
+                if r.status != 200:
+                    raise Exception(f"Gemini modeller {r.status}: {str(d)[:150]}")
+        names = [m["name"].split("/")[-1] for m in d.get("models", [])
+                 if "tts" in m["name"] and "generateContent" in m.get("supportedGenerationMethods", [])]
+        if not names:
+            raise Exception("Gemini hesabında ses (TTS) modeli bulunamadı")
+        names.sort(key=lambda n: ("flash" not in n, n))
+        pick = names[0]
+    GEM["model"] = pick
+    return pick
+
+
+async def gemini_speak(text, voice):
+    if not GEMINI_KEY:
+        raise Exception("GEMINI_API_KEY ayarlı değil")
+    tags = [t.lower().strip() for t in re.findall(r"\[([a-zA-Z ]+)\]", text)]
+    clean = re.sub(r"\s+", " ", re.sub(r"\[[a-zA-Z ]+\]", "", text)).strip()
+    if not clean:
+        raise Exception("Okunacak metin yok")
+    style = next((GEMINI_STYLE[t] for t in tags if t in GEMINI_STYLE), None)
+    prompt = f"Say {style}: {clean}" if style else clean
+    model = await gemini_tts_model()
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {
+                                     "voiceName": voice or "Kore"}}}}}
+    async with ClientSession() as cs:
+        async with cs.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                           headers={"x-goog-api-key": GEMINI_KEY}, json=body) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise Exception(f"Gemini {r.status}: {str(d)[:200]}")
+    try:
+        part = d["candidates"][0]["content"]["parts"][0]["inlineData"]
+    except Exception:
+        raise Exception("Gemini ses döndürmedi, tekrar dene")
+    pcm = base64.b64decode(part["data"])
+    m = re.search(r"rate=(\d+)", part.get("mimeType", ""))
+    rate = int(m.group(1)) if m else 24000
+    path = os.path.join(MEDIA, f"gem_{int(time.time() * 1000)}.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return path, len(pcm) / (rate * 2)
+
+
+async def speak(text, voice, model, gvoice):
+    """(dosya, süre, kaynak) döndürür. ElevenLabs olmazsa Gemini'ye düşer."""
+    if model == "gemini" or not ELEVEN_KEY:
+        p, secs = await gemini_speak(text, gvoice)
+        return p, secs, "gemini"
+    try:
+        p, secs = await eleven_speak(text, voice, model)
+        return p, secs, "elevenlabs"
+    except Exception as e:
+        if not GEMINI_KEY:
+            raise
+        CHAT["log"].append(["Uyarı", f"ElevenLabs olmadı, Gemini ile devam: {str(e)[:90]}"])
+        p, secs = await gemini_speak(text, gvoice)
+        return p, secs, "gemini"
+
+
+async def respond(pcm):
+    try:
+        pcm = pcm[: len(pcm) // 2 * 2]
+        rms = audioop.rms(pcm, 2)
+        if 0 < rms < 3000:  # sessiz sesleri yükselt
+            pcm = audioop.mul(pcm, 2, min(8.0, 3000 / rms))
+        t0 = time.time()
+        text = await groq_stt(make_wav(pcm))
+        t1 = time.time()
+        low = text.lower()
+        if len(text) < 3 or (len(text) < 80 and any(k in low for k in HALLU)):
+            if text:
+                CHAT["log"].append(["Yok sayıldı", text])
+            return
+        CHAT["log"].append(["Duyulan", text])
+        reply = await groq_chat(text)
+        t2 = time.time()
+        CHAT["log"].append(["Cevap", reply])
+        path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"], CHAT["gvoice"])
+        t3 = time.time()
+        key, acc = current()
+        stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                             video_flags=MediaStream.Flags.IGNORE)
+        await acc["calls"].play(DB["target"], stream)
+        t4 = time.time()
+        CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
+                                    f"ses üretme {t3-t2:.1f}s • oynatma {t4-t3:.1f}s • {via}"])
+        CHAT["until"] = time.time() + secs + 1.0  # konuşurken dinleme
+        old, STATE["file"] = STATE["file"], path
+        if old and old != path and os.path.exists(old):
+            os.remove(old)
+    except Exception as e:
+        CHAT["log"].append(["Hata", f"{type(e).__name__}: {e}"[:200]])
+    finally:
+        CHAT["log"] = CHAT["log"][-20:]
+        CHAT["busy"] = False
+
+
+async def on_frames(update):
+    try:
+        await _on_frames(update)
+    except Exception as e:
+        CHAT["log"].append(["Hata", f"dinleyici: {type(e).__name__}: {e}"[:200]])
+        CHAT["log"] = CHAT["log"][-20:]
+
+
+async def _on_frames(update):
+    if CHAT["on"]:  # tanı bilgisi: ses geliyor mu, seviyesi ne?
+        for fr in getattr(update, "frames", []):
+            d = fr.frame[: len(fr.frame) // 2 * 2]
+            CHAT["stat"]["n"] += 1
+            CHAT["stat"]["len"] = len(fr.frame)
+            if d:
+                CHAT["stat"]["rms"] = max(audioop.rms(d, 2), CHAT["stat"]["rms"] // 2)
+    if not CHAT["on"] or CHAT["busy"] or time.time() < CHAT["until"]:
+        return
+    for fr in getattr(update, "frames", []):
+        data = fr.frame[: len(fr.frame) // 2 * 2]
+        if not data:
+            continue
+        b = CHAT["bufs"].setdefault(fr.ssrc, {"pcm": bytearray(), "speech": 0.0,
+                                              "sil": 0.0, "pre": bytearray()})
+        if not CHAT["chk"] and audioop.rms(data, 2) > VAD_THRESHOLD:
+            CHAT["chk"] = True
+            if CHAT["ch"] == 1 and looks_stereo(data):
+                CHAT["ch"] = 2
+            CHAT["log"].append(["Ses biçimi", f'{CHAT["ch"]} kanal, {REC_RATE} Hz'])
+        dur = len(data) / (2 * CHAT["ch"] * REC_RATE)
+        if audioop.rms(data, 2) > VAD_THRESHOLD:
+            if not b["pcm"]:
+                b["pcm"] += b["pre"]  # konuşmanın ilk hecesi kesilmesin
+                b["pre"] = bytearray()
+            b["pcm"] += data
+            b["speech"] += dur
+            b["sil"] = 0.0
+        elif b["pcm"]:
+            b["pcm"] += data
+            b["sil"] += dur
+        else:
+            b["pre"] += data
+            b["pre"] = b["pre"][-(2 * CHAT["ch"] * REC_RATE * 3 // 10):]
+        if b["pcm"] and (b["sil"] >= VAD_SIL or b["speech"] >= 20):
+            seg, sp = bytes(b["pcm"]), b["speech"]
+            b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
+            if sp >= 0.6 and not CHAT["busy"]:
+                CHAT["busy"] = True
+                asyncio.ensure_future(respond(seg))
+
+
 @api
 async def chat_start(request):
     if not CHAT_OK:
