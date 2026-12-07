@@ -11,6 +11,7 @@ import array
 import asyncio
 import audioop
 import base64
+import difflib
 import hmac
 import io
 import json
@@ -52,7 +53,7 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
 MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5", "gemini")  # konuşma algılama eşiği
 DEFAULT_PERSONA = (
     "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
-    "Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde "
+    "Türkçe konuş, en fazla 1 kısa cümle kur (en çok 15 kelime). Cevabında uygun yerlerde "
     "[laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan."
 )
 
@@ -69,10 +70,12 @@ ACC = {}      # key -> {"client", "calls"}
 LOGIN = {}    # bekleyen giriş
 STATE = {"playing": None, "file": None}
 MIC = {"token": None, "active": False}
+TTS_LOCK = asyncio.Lock()
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
         "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {},
-        "ch": REC_CH, "chk": False, "hint": "", "gvoice": "Kore"}
+        "ch": REC_CH, "chk": False, "hint": "", "gvoice": "Kore",
+        "last_reply": "", "last_text": "", "last_t": 0.0}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -357,15 +360,20 @@ async def tts(request):
         raise Exception("Metin boş")
     if len(text) > 1500:
         raise Exception("Metin en fazla 1500 karakter olabilir")
-    path, secs, via = await speak(text, voice, model, d.get("gvoice") or "Kore")
-    stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                         video_flags=MediaStream.Flags.IGNORE)
-    await acc["calls"].play(DB["target"], stream)
-    STATE["playing"] = key
-    old, STATE["file"] = STATE["file"], path
-    if old and old != path and os.path.exists(old):
-        os.remove(old)
-    return {"via": via}
+    if TTS_LOCK.locked():
+        raise Exception("Önceki ses hâlâ hazırlanıyor, bekle")
+    async with TTS_LOCK:  # aynı anda tek okuma: üst üste tıklama tekrar çalma yapmasın
+        t0 = time.time()
+        path, secs, via = await speak(text, voice, model, d.get("gvoice") or "Kore")
+        sn = round(time.time() - t0, 1)
+        stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                             video_flags=MediaStream.Flags.IGNORE)
+        await acc["calls"].play(DB["target"], stream)
+        STATE["playing"] = key
+        old, STATE["file"] = STATE["file"], path
+        if old and old != path and os.path.exists(old):
+            os.remove(old)
+    return {"via": via, "sn": sn}
 
 
 def looks_stereo(data):
@@ -555,7 +563,23 @@ async def speak(text, voice, model, gvoice):
         return p, secs, "gemini"
 
 
-async def respond(pcm):
+STOP_RE = re.compile(r"\b(sus|kes|dur|sessiz|yeter|kapat)\b")
+
+
+def _norm(t):
+    return re.sub(r"[^\w ]", "", t.replace("İ", "i").replace("I", "ı").lower()).strip()
+
+
+async def stop_playback():
+    key, acc = current()
+    try:
+        await acc["calls"].pause(DB["target"])
+    except Exception:
+        pass
+    CHAT["until"] = 0.0
+
+
+async def respond(pcm, playing=False):
     try:
         pcm = pcm[: len(pcm) // 2 * 2]
         rms = audioop.rms(pcm, 2)
@@ -569,15 +593,33 @@ async def respond(pcm):
             if text:
                 CHAT["log"].append(["Yok sayıldı", text])
             return
+        n = _norm(text)
+        if STOP_RE.search(n) and len(n.split()) <= 4:  # "sus", "sesini kes", "dur"...
+            await stop_playback()
+            CHAT["log"].append(["Komut", f"durduruldu ({text})"])
+            return
+        if playing:
+            return  # bot konuşurken sadece durdurma komutu dinlenir
+        if CHAT["last_reply"] and difflib.SequenceMatcher(None, n, CHAT["last_reply"]).ratio() > 0.55:
+            CHAT["log"].append(["Yankı", f"yok sayıldı ({text})"])
+            return
+        if n == CHAT["last_text"] and time.time() - CHAT["last_t"] < 15:
+            return
+        CHAT["last_text"], CHAT["last_t"] = n, time.time()
         CHAT["log"].append(["Duyulan", text])
         reply = await groq_chat(text)
         t2 = time.time()
+        CHAT["last_reply"] = _norm(re.sub(r"\[[a-zA-Z ]+\]", "", reply))
         CHAT["log"].append(["Cevap", reply])
         path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"], CHAT["gvoice"])
         t3 = time.time()
         key, acc = current()
         stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
                              video_flags=MediaStream.Flags.IGNORE)
+        try:
+            await acc["calls"].resume(DB["target"])  # durdurulduysa devam ettir
+        except Exception:
+            pass
         await acc["calls"].play(DB["target"], stream)
         t4 = time.time()
         CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
@@ -609,7 +651,7 @@ async def _on_frames(update):
             CHAT["stat"]["len"] = len(fr.frame)
             if d:
                 CHAT["stat"]["rms"] = max(audioop.rms(d, 2), CHAT["stat"]["rms"] // 2)
-    if not CHAT["on"] or CHAT["busy"] or time.time() < CHAT["until"]:
+    if not CHAT["on"] or CHAT["busy"]:
         return
     for fr in getattr(update, "frames", []):
         data = fr.frame[: len(fr.frame) // 2 * 2]
@@ -641,7 +683,7 @@ async def _on_frames(update):
             b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
             if sp >= 0.6 and not CHAT["busy"]:
                 CHAT["busy"] = True
-                asyncio.ensure_future(respond(seg))
+                asyncio.ensure_future(respond(seg, time.time() < CHAT["until"]))
 
 
 @api
@@ -663,7 +705,8 @@ async def chat_start(request):
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
                 log=[], hist=[], bufs={}, busy=False, until=0.0,
                 stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False,
-                hint=(d.get("hint") or "")[:200], gvoice=d.get("gvoice") or "Kore")
+                hint=(d.get("hint") or "")[:200], gvoice=d.get("gvoice") or "Kore",
+                last_reply="", last_text="", last_t=0.0)
     CHAT["upd"] = {}
     vers = []
     for p in ("py-tgcalls", "ntgcalls", "kurigram"):
@@ -837,7 +880,7 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
  <div class="card"><h2>🤖 Sohbet modu</h2>
   <div class="hint">Sesli sohbette sana cevap verir: dinler, anlar, ElevenLabs sesiyle konuşur. Model ve ses yukarıdaki "Metni oku" kartından seçilir.</div>
   <label class="f">Karakter / talimat</label>
-  <textarea id="persona" rows="4" maxlength="800">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe konuş, en fazla 2 kısa cümle kur. Cevabında uygun yerlerde [laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan.</textarea>
+  <textarea id="persona" rows="4" maxlength="800">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe konuş, en fazla 1 kısa cümle kur (en çok 15 kelime). Cevabında uygun yerlerde [laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan.</textarea>
   <label class="f">Sık geçen isim / kelimeler (daha doğru anlaması için)</label>
   <input id="hint" placeholder="Örn: Aylin, Zeynep, Telegram">
   <button id="chatbtn" onclick="chatToggle()">🤖 Sohbeti başlat</button>
@@ -973,8 +1016,13 @@ async function loadVoices(){
  try{const r=await fetch('/api/voices');const d=await r.json();if(d.error){$('voice').innerHTML='<option value="">'+esc(d.error)+'</option>';return}
   if(!d.voices.length){$('voice').innerHTML='<option value="">Varsayılan ses</option>';return}
   $('voice').innerHTML=d.voices.map(v=>`<option value="${esc(v.id)}"${v.id===d.default?' selected':''}>${esc(v.name)}</option>`).join('')}catch(e){}}
+let speaking=false;
 async function speak(){const t=$('ttsText').value.trim();if(!t)return toast('Önce metin yaz',false);
- toast('Ses hazırlanıyor...');const d=await call('/api/tts',{text:t,voice:$('voice').value,gvoice:$('gvoice').value,model:$('model').value});if(d){toast(d.via==='gemini'?'🗣 Gemini sesiyle okunuyor':'🗣 Okunuyor');load()}}
+ if(speaking)return toast('Ses hazırlanıyor, tekrar basma, bekle',false);
+ speaking=true;toast('Ses hazırlanıyor, tekrar basma...');
+ try{const d=await call('/api/tts',{text:t,voice:$('voice').value,gvoice:$('gvoice').value,model:$('model').value});
+  if(d){toast('🗣 Okunuyor ('+d.via+', '+d.sn+' sn\'de hazırlandı)');load()}}
+ finally{speaking=false}}
 let mic=null;
 function micUI(on){$('micbtn').textContent=on?'⏹ Mikrofonu kapat':'🎤 Mikrofonu aç';$('micbtn').className=on?'r':'';$('micst').textContent=on?'🔴 Canlı: konuştuğun ses sesli sohbette (1-3 sn gecikme olabilir)':'Telefonun mikrofonu sesli sohbete aktarılır. Kulaklık kullan, ekran açık kalsın.'}
 async function micToggle(){
