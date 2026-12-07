@@ -1,5 +1,4 @@
-pyrofork
+kurigram
 tgcrypto
 py-tgcalls
 aiohttp
-google-genai
