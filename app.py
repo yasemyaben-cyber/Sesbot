@@ -56,9 +56,13 @@ DEFAULT_PERSONA = (
     "[laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan."
 )
 
-MEDIA = os.path.join(DATA_DIR, "media")
+import shutil
+MEDIA = "/tmp/media"  # geçici disk: volume'u doldurmaz
 DB_FILE = os.path.join(DATA_DIR, "db.json")
+os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(MEDIA, exist_ok=True)
+# eski volume'daki medya dosyalarını temizle (db.json'a dokunmaz)
+shutil.rmtree(os.path.join(DATA_DIR, "media"), ignore_errors=True)
 
 DB = {"sessions": {}, "target": None, "selected": None}
 if os.path.exists(DB_FILE):
@@ -67,7 +71,7 @@ if os.path.exists(DB_FILE):
 
 ACC = {}      # key -> {"client", "calls"}
 LOGIN = {}    # bekleyen giriş
-STATE = {"playing": None, "file": None}
+STATE = {"playing": None, "file": None, "all": []}  # all: sesli sohbete giren hesap anahtarları
 MIC = {"token": None, "active": False}
 TTS_LOCK = asyncio.Lock()
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
@@ -167,7 +171,7 @@ async def state(request):
         accs.append({"key": key, "first": me.first_name or "", "last": me.last_name or "",
                      "username": me.username or "", "bio": bio})
     return {"accounts": accs, "selected": DB.get("selected"),
-            "target": DB.get("target"), "playing": STATE["playing"],
+            "target": DB.get("target"), "playing": STATE["playing"], "joined": len(STATE["all"]),
             "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:], "stat": CHAT["stat"], "upd": CHAT["upd"]}}
 
 
@@ -251,6 +255,8 @@ async def delete(request):
     if a:
         await a["client"].stop()
     DB["sessions"].pop(key, None)
+    if key in STATE["all"]:
+        STATE["all"].remove(key)
     if DB.get("selected") == key:
         DB["selected"] = next(iter(ACC), None)
     save()
@@ -277,6 +283,7 @@ async def target(request):
     else:
         chat = await c.get_chat(int(t) if t.lstrip("-").isdigit() else t)
     DB["target"] = chat.id
+    DB["target_link"] = t if ("t.me/" in t or "joinchat" in t or t.startswith("@")) else None
     save()
     return {"title": chat.title}
 
@@ -325,6 +332,40 @@ async def joinvc(request):
         raise Exception("Önce hedef grubu seç")
     await acc["calls"].play(DB["target"])  # medya vermeden sadece katıl
     STATE["playing"] = key
+
+
+@api
+async def joinall(request):
+    if not ACC:
+        raise Exception("Önce hesap ekle")
+    if not DB.get("target"):
+        raise Exception("Önce hedef grubu seç")
+    link = DB.get("target_link")
+    ok, errs = 0, []
+    for key, a in list(ACC.items()):
+        if key in STATE["all"]:
+            ok += 1
+            continue
+        if key == STATE["playing"]:  # zaten sesli sohbette
+            STATE["all"].append(key)
+            ok += 1
+            continue
+        try:
+            if link:  # hesap grupta değilse davet linkiyle katıl
+                try:
+                    await a["client"].join_chat(link)
+                except UserAlreadyParticipant:
+                    pass
+            await a["calls"].play(DB["target"])
+            STATE["all"].append(key)
+            ok += 1
+        except Exception as e:
+            errs.append(f"{key}: {type(e).__name__}: {str(e)[:80]}")
+        await asyncio.sleep(1)  # flood koruması
+    if STATE["all"]:
+        ck, _ = current()
+        STATE["playing"] = ck if ck in STATE["all"] else STATE["all"][0]
+    return {"joined": ok, "total": len(ACC), "errors": errs}
 
 
 @api
@@ -736,17 +777,29 @@ async def mic_ws(request):
 @api
 async def ctl(request):
     action = (await request.json())["action"]
-    key = STATE["playing"]
-    if key not in ACC:
+    keys = [k for k in STATE["all"] if k in ACC]
+    if STATE["playing"] in ACC and STATE["playing"] not in keys:
+        keys.append(STATE["playing"])
+    if not keys:
         raise Exception("Şu an çalan yok")
-    pc, t = ACC[key]["calls"], DB["target"]
-    if action == "pause":
-        await pc.pause(t)
-    elif action == "resume":
-        await pc.resume(t)
-    else:
-        await pc.leave_call(t)
+    t = DB["target"]
+    first_err = None
+    for k in keys:
+        pc = ACC[k]["calls"]
+        try:
+            if action == "pause":
+                await pc.pause(t)
+            elif action == "resume":
+                await pc.resume(t)
+            else:
+                await pc.leave_call(t)
+        except Exception as e:
+            first_err = first_err or e
+    if action not in ("pause", "resume"):
         STATE["playing"] = None
+        STATE["all"] = []
+    elif first_err and len(keys) == 1:
+        raise first_err
 
 
 HTML = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
@@ -817,6 +870,7 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
  </div>
  <div class="card"><h2>🎛 Kontrol</h2>
   <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
+  <button onclick="joinall()">👥 Tüm hesapları sesli sohbete sok</button>
   <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
   <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık</button>
  </div>
@@ -874,7 +928,7 @@ function render(){
  const act=S.accounts.find(a=>a.key===S.selected);
  $('chips').innerHTML=`<span class="chip">🎯 <b>${esc(S.target||'seçilmedi')}</b></span>
  <span class="chip">👤 <b>${esc(act?nm(act):'hesap yok')}</b></span>
- <span class="chip ${S.playing?'on':''}">${S.playing?'🟢 Sesli sohbette':'⚪ Boşta'}</span>`;
+ <span class="chip ${S.playing?'on':''}">${S.playing?'🟢 Sesli sohbette'+(S.joined>1?' ('+S.joined+')':''):'⚪ Boşta'}</span>`;
  $('curT').textContent=S.target||'seçilmedi';
  renderAccs();renderChat()}
 
@@ -928,6 +982,7 @@ function play(){
   if(x.status>=400||d.error)toast(d.error||'Hata oluştu',false);else{toast('▶️ Oynatılıyor');load()}};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
+async function joinall(){const d=await call('/api/joinall',{});if(d){if(d.errors.length)toast('Giren: '+d.joined+'/'+d.total+' • '+d.errors[0],false);else toast('👥 '+d.joined+' hesap sesli sohbette');load()}}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
@@ -997,6 +1052,7 @@ app.add_routes([
     web.post("/api/target", target),
     web.post("/api/play", play),
     web.post("/api/join", joinvc),
+    web.post("/api/joinall", joinall),
     web.post("/api/chat/start", chat_start),
     web.post("/api/chat/stop", chat_stop),
     web.get("/api/voices", voices),
