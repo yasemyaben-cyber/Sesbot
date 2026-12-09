@@ -18,6 +18,7 @@ import difflib
 import fcntl
 import hmac
 import inspect
+import re
 import io
 import json
 import os
@@ -32,6 +33,10 @@ from importlib.metadata import version as _pkgver
 
 from aiohttp import ClientSession, FormData, WSMsgType, web
 from pyrogram import Client
+try:
+    from pyrogram.raw import functions as rawf
+except Exception:
+    rawf = None
 from pyrogram.errors import SessionPasswordNeeded, UserAlreadyParticipant
 from google import genai
 from google.genai import types
@@ -63,6 +68,7 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
 GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "Aoede")
 GEMINI_AFFECTIVE = os.environ.get("GEMINI_AFFECTIVE", "1") == "1"
+GEMINI_NO_INT = os.environ.get("GEMINI_NO_INTERRUPT", "1") == "1"  # bot lafını bitirsin, kesilmesin
 IN_RATE, OUT_RATE = 16000, 24000
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
@@ -78,7 +84,9 @@ DEFAULT_PERSONA = (
     "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe, günlük "
     "konuşma diliyle konuş. Cevapların kısa olsun (1-2 cümle). Duygularını sesinle doğal "
     "göster: sevinince coş, üzülünce yumuşa, komik olunca gül, şaşırınca şaşır. "
-    "Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma, 'yapay zekayım' deme."
+    "Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma. "
+    "Sohbette birden çok kişi olabilir; [Sistem notu] kimin konuştuğunu söyler. Herkesle ayrı ayrı, "
+    "adıyla konuş ve kimin ne dediğini karıştırma."
 )
 
 import shutil
@@ -567,6 +575,9 @@ def live_config(handle=None):
             sliding_window=t.SlidingWindow()),
         session_resumption=t.SessionResumptionConfig(handle=handle),
     )
+    if CHAT["noint"]:  # konuşurken biri girerse kesilme; o kişiyi dinle, sırası gelince cevapla
+        kw["realtime_input_config"] = t.RealtimeInputConfig(
+            activity_handling=t.ActivityHandling.NO_INTERRUPTION)
     if CHAT["aff"]:
         kw["enable_affective_dialog"] = True  # duygusal ton uyumu (v1alpha gerekebilir)
     return t.LiveConnectConfig(**kw)
@@ -575,6 +586,80 @@ def live_config(handle=None):
 def log(kind, text):
     CHAT["log"].append([kind, text])
     CHAT["log"] = CHAT["log"][-20:]
+
+
+def _clean_name(s):
+    s = "".join(ch for ch in (s or "") if ch.isprintable())
+    return re.sub(r'[\[\]<>{}"`]', "", s).strip()[:40]
+
+
+def _peer_name(peer, res):
+    uid = getattr(peer, "user_id", None)
+    if uid is not None:
+        for u in res.users:
+            if u.id == uid:
+                return (" ".join(x for x in (u.first_name, u.last_name) if x)
+                        or (u.username or f"kişi{uid}"))
+    cid = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None)
+    for ch in getattr(res, "chats", []):
+        if ch.id == cid:
+            return ch.title
+    return None
+
+
+async def lookup_name(ssrc):
+    """Ses kaynağı (ssrc) -> Telegram'daki görünen ad."""
+    if rawf is None:
+        raise Exception("pyrogram.raw yok")
+    key, acc = current()
+    c, tgt = acc["client"], DB["target"]
+    if CHAT["gcall"] is None:
+        peer = await c.resolve_peer(tgt)
+        if str(tgt).startswith("-100"):
+            full = await c.invoke(rawf.channels.GetFullChannel(channel=peer))
+        else:
+            full = await c.invoke(rawf.messages.GetFullChat(chat_id=-int(tgt)))
+        CHAT["gcall"] = full.full_chat.call
+        if CHAT["gcall"] is None:
+            raise Exception("aktif sesli sohbet bulunamadı")
+    signed = ssrc - (1 << 32) if ssrc >= (1 << 31) else ssrc
+    seen = []
+    for sources in ([signed], []):
+        res = await c.invoke(rawf.phone.GetGroupParticipants(
+            call=CHAT["gcall"], ids=[], sources=sources, offset="", limit=100))
+        for p in res.participants:
+            seen.append(p.source)
+            if (p.source & 0xFFFFFFFF) == (ssrc & 0xFFFFFFFF):
+                return _peer_name(p.peer, res)
+    raise Exception(f"ssrc {ssrc} eşleşmedi, sohbetteki kaynaklar: {seen[:6]}")
+
+
+async def announce(ssrc):
+    """Konuşan kişi değişince adını bulur ve Gemini'ye not olarak iletir."""
+    try:
+        if ssrc not in CHAT["names"]:
+            try:
+                CHAT["names"][ssrc] = _clean_name(await asyncio.wait_for(lookup_name(ssrc), 4)) or None
+            except Exception as e:
+                CHAT["names"][ssrc] = None
+                log("Uyarı", f"ad çözülemedi: {type(e).__name__}: {e}"[:230])
+        name = CHAT["names"][ssrc]
+        if not name:
+            return
+        log("Konuşan", name)
+        sess = CHAT.get("sess")
+        if sess and CHAT["names_ok"]:
+            note = (f"[Sistem notu: Şu an sana {name} konuşuyor. Ona adıyla hitap et ve cevabını "
+                    f"yalnızca ona ver. Bu notu sesli okuma.]")
+            try:
+                await sess.send_client_content(
+                    turns=types.Content(role="user", parts=[types.Part(text=note)]),
+                    turn_complete=False)
+            except Exception as e:
+                CHAT["names_ok"] = False
+                log("Uyarı", f"ad bilgisi Gemini'ye iletilemedi: {type(e).__name__}: {e}"[:230])
+    finally:
+        CHAT["gate"].set()
 
 
 async def g_send(sess):
@@ -589,6 +674,11 @@ async def g_send(sess):
             if time.time() > quiet_until:
                 continue  # uzun süredir ses yok: boşuna jeton harcama
             chunk = bytes(6400)  # 200 ms sessizlik @16 kHz
+        if not CHAT["gate"].is_set():
+            try:
+                await asyncio.wait_for(CHAT["gate"].wait(), 3)
+            except asyncio.TimeoutError:
+                CHAT["gate"].set()
         await sess.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}"))
 
@@ -642,12 +732,14 @@ async def g_session():
                                                    config=live_config(CHAT["handle"])) as sess:
                 fails = 0
                 log("Gemini", "bağlandı")
+                CHAT["sess"] = sess
                 tasks = [asyncio.ensure_future(g_send(sess)), asyncio.ensure_future(g_recv(sess))]
                 try:
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for t in done:
                         t.result()
                 finally:
+                    CHAT["sess"] = None
                     for t in tasks:
                         t.cancel()
         except asyncio.CancelledError:
@@ -657,6 +749,10 @@ async def g_session():
         except Exception as e:
             fails += 1
             msg = f"{type(e).__name__}: {e}"[:220]
+            if CHAT["noint"] and fails == 1 and any(k in msg for k in ("ctivity", "ealtime", "nterrupt")):
+                CHAT["noint"] = False  # model desteklemiyor: varsayılan davranışla dene
+                log("Uyarı", "araya girme engelleme kapatıldı (model desteklemiyor)")
+                continue
             if CHAT["aff"] and fails == 1 and "ffective" in msg:
                 CHAT["aff"] = False  # bu model duygu modunu desteklemiyor: onsuz dene
                 log("Uyarı", "duygu modu kapatıldı")
@@ -837,6 +933,8 @@ async def _on_frames(update):
         if CHAT["ssrc"] is None or now - CHAT["ssrc_t"] > 1.5:
             if lvl > VAD_THRESHOLD and fr.ssrc != CHAT["ssrc"]:
                 CHAT["ssrc"], CHAT["rs"] = fr.ssrc, None
+                CHAT["gate"].clear()  # ad notu gidene kadar bu kişinin sesi bekler
+                asyncio.ensure_future(announce(fr.ssrc))
             elif CHAT["ssrc"] is None:
                 continue
         if fr.ssrc != CHAT["ssrc"]:
@@ -871,12 +969,15 @@ async def chat_start(request):
     d = await request.json()
     v = d.get("voice")
     CHAT.update(voice=v if v in GEMINI_VOICES else GEMINI_VOICE,
-                persona=(d.get("persona") or DEFAULT_PERSONA)[:1500],
+                persona=(d.get("persona") or DEFAULT_PERSONA)[:3000],
                 log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
-                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, names={}, gcall=None,
+                sess=None, names_ok=True,
                 raw=bool(EXT_OK and hasattr(PyTgCalls, "send_frame")),
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
+    CHAT["gate"] = asyncio.Event()
+    CHAT["gate"].set()
     vers = []
     for p in ("py-tgcalls", "ntgcalls", "kurigram", "google-genai"):
         try:
@@ -1097,7 +1198,7 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
   <label class="f">Gemini sesi</label>
   <select id="gvoice"><option value="Aoede">Aoede</option><option value="Kore">Kore</option><option value="Leda">Leda</option><option value="Zephyr">Zephyr</option><option value="Laomedeia">Laomedeia</option><option value="Sulafat">Sulafat</option><option value="Callirrhoe">Callirrhoe</option><option value="Puck">Puck</option><option value="Charon">Charon</option><option value="Fenrir">Fenrir</option><option value="Orus">Orus</option><option value="Achird">Achird</option><option value="Enceladus">Enceladus</option><option value="Algieba">Algieba</option></select>
   <label class="f">Karakter / talimat</label>
-  <textarea id="persona" rows="5" maxlength="1500">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe, günlük konuşma diliyle konuş. Cevapların kısa olsun (1-2 cümle). Duygularını sesinle doğal göster: sevinince coş, üzülünce yumuşa, komik olunca gül, şaşırınca şaşır. Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma.</textarea>
+  <textarea id="persona" rows="5" maxlength="3000">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe, günlük konuşma diliyle konuş. Cevapların kısa olsun (1-2 cümle). Duygularını sesinle doğal göster: sevinince coş, üzülünce yumuşa, komik olunca gül, şaşırınca şaşır. Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma.</textarea>
   <button id="chatbtn" onclick="chatToggle()">🤖 Sohbeti başlat</button>
   <div id="chatlog" class="hint"></div>
  </div>
