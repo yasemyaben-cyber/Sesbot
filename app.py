@@ -17,6 +17,7 @@ import base64
 import difflib
 import fcntl
 import hmac
+import inspect
 import io
 import json
 import os
@@ -44,6 +45,12 @@ try:  # ses kaydı için (py-tgcalls sürümüne bağlı)
 except Exception as _e:
     print("Sohbet modu devre dışı:", _e)
     CHAT_OK = False
+
+try:  # ffmpeg'siz ham ses gönderimi (py-tgcalls sürümüne bağlı)
+    from pytgcalls.types import ExternalMedia
+    EXT_OK = True
+except Exception:
+    EXT_OK = False
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -123,6 +130,9 @@ async def start_account(session):
             async def _upd(_, update):
                 name = type(update).__name__
                 CHAT["upd"][name] = CHAT["upd"].get(name, 0) + 1
+                if (name == "StreamEnded" and CHAT.get("on")
+                        and "MICROPHONE" in str(getattr(update, "device", ""))):
+                    CHAT["ended"] = time.time()  # çıkış akışı koptu: yeniden kurulacak
                 if CHAT.get("on") and name not in ("StreamFrames", "UpdatedGroupCallParticipant"):
                     log("Olay", f"{name}: {str(update)[:160]}")
                 if isinstance(update, StreamFrames):
@@ -659,32 +669,139 @@ async def g_session():
             await asyncio.sleep(min(2 * fails, 8))
 
 
+UNIT = 480  # 10 ms @ 24 kHz mono 16-bit
+
+
+def _pdone(t):
+    if t.cancelled():
+        return
+    e = t.exception()
+    if e:
+        log("Hata", f"çıkış akışı: {type(e).__name__}: {e}"[:220])
+
+
+async def out_start():
+    """Botun konuşma çıkışını kurar. Önce ffmpeg'siz ham ses, olmazsa FIFO+ffmpeg."""
+    key, acc = current()
+    calls = acc["calls"]
+    CHAT["calls"] = calls
+    tgt = DB["target"]
+    try:
+        await calls.resume(tgt)
+    except Exception:
+        pass
+    old = CHAT.get("play_t")
+    if old and not old.done():
+        old.cancel()
+    if CHAT["raw"]:
+        try:
+            st = MediaStream(ExternalMedia.AUDIO, audio_parameters=AudioQuality.HIGH,
+                             video_flags=MediaStream.Flags.IGNORE)
+            t = asyncio.ensure_future(calls.play(tgt, st))
+            done, _ = await asyncio.wait({t}, timeout=4)
+            if done:
+                t.result()
+            t.add_done_callback(_pdone)
+            CHAT["play_t"], CHAT["rs_out"] = t, None
+            log("Bilgi", "çıkış: ham ses modu")
+            return
+        except Exception as e:
+            log("Uyarı", f"ham ses modu olmadı ({type(e).__name__}: {e})"[:220])
+            CHAT["raw"] = False
+    fd = CHAT.get("fd")
+    if fd is not None:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        CHAT["fd"] = None
+    try:
+        os.remove(GFIFO)
+    except Exception:
+        pass
+    os.mkfifo(GFIFO)
+    fd = os.open(GFIFO, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        fcntl.fcntl(fd, 1031, 1 << 16)
+    except Exception:
+        pass
+    os.write(fd, wav_header(OUT_RATE))
+    CHAT["fd"] = fd
+    stream = MediaStream(GFIFO, audio_parameters=AudioQuality.HIGH,
+                         audio_flags=MediaStream.Flags.REQUIRED,
+                         video_flags=MediaStream.Flags.IGNORE)
+    t = asyncio.ensure_future(calls.play(tgt, stream))
+    t.add_done_callback(_pdone)
+    CHAT["play_t"] = t
+    log("Bilgi", "çıkış: FIFO modu")
+
+
+async def g_super():
+    """Çıkış akışı kopunca (StreamEnded) yeniden kurar."""
+    n, last = 0, 0.0
+    while CHAT["on"]:
+        await asyncio.sleep(0.5)
+        t = CHAT.get("ended", 0.0)
+        if t and time.time() - t > 0.5:
+            CHAT["ended"] = 0.0
+            if time.time() - last > 60:
+                n = 0
+            n, last = n + 1, time.time()
+            if n > 6:
+                log("Hata", "çıkış akışı sürekli kopuyor, vazgeçildi")
+                break
+            log("Bilgi", f"çıkış akışı yeniden kuruluyor ({n})")
+            try:
+                await out_start()
+            except Exception as e:
+                log("Hata", f"yeniden kurulamadı: {type(e).__name__}: {e}"[:200])
+
+
 async def g_play():
-    """Gemini'nin 24 kHz sesini gerçek zamanlı FIFO'ya yazar; ses yokken sessizlik basar (akış kopmasın)."""
-    fd = CHAT["fd"]
-    sil = bytes(FRAME)
+    """Gemini'nin 24 kHz sesini gerçek zamanlı Telegram'a gönderir; ses yokken sessizlik basar."""
+    sil = bytes(UNIT)
     nxt = time.monotonic()
-    pend, real = None, False
+    pend, real, errs = None, False, 0
     while CHAT["on"]:
         if pend is None:
             out = CHAT["out"]
             real = True
-            if len(out) >= FRAME:
-                pend = bytes(out[:FRAME])
-                del out[:FRAME]
+            if len(out) >= UNIT:
+                pend = bytes(out[:UNIT])
+                del out[:UNIT]
             elif out and time.time() - CHAT["last_audio"] > 0.15:
-                pend = bytes(out) + bytes(FRAME - len(out))  # kuyruktaki son kırıntı
+                pend = bytes(out) + bytes(UNIT - len(out))
                 out.clear()
             else:
                 pend, real = sil, False
         try:
-            os.write(fd, pend)
+            if CHAT["raw"]:
+                mono, CHAT["rs_out"] = audioop.ratecv(pend, 2, 1, OUT_RATE, 48000, CHAT["rs_out"])
+                r = CHAT["calls"].send_frame(DB["target"], Device.MICROPHONE,
+                                             audioop.tostereo(mono, 2, 1, 1))
+                if inspect.isawaitable(r):
+                    await r
+            else:
+                if CHAT["fd"] is None:
+                    raise BlockingIOError
+                os.write(CHAT["fd"], pend)
             if real:
                 CHAT["stat"]["wout"] += len(pend)
-            pend = None
+            pend, errs = None, 0
         except BlockingIOError:
-            CHAT["stat"]["blk"] += 1  # boru dolu: ffmpeg okumuyor olabilir
-        nxt += 0.02
+            CHAT["stat"]["blk"] += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            pend = None
+            errs += 1
+            if errs <= 3:
+                log("Hata", f"ses gönderme: {type(e).__name__}: {e}"[:200])
+            if CHAT["raw"] and errs >= 5:
+                CHAT["raw"], errs = False, 0
+                CHAT["ended"] = time.time()
+                log("Uyarı", "ham ses çalışmadı, FIFO yöntemine geçiliyor")
+        nxt += 0.01
         d = nxt - time.monotonic()
         if d > 0:
             await asyncio.sleep(d)
@@ -757,7 +874,8 @@ async def chat_start(request):
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:1500],
                 log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
-                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None,
+                raw=bool(EXT_OK and hasattr(PyTgCalls, "send_frame")),
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
     vers = []
     for p in ("py-tgcalls", "ntgcalls", "kurigram", "google-genai"):
@@ -768,35 +886,14 @@ async def chat_start(request):
     log("Sürüm", ", ".join(vers))
     await acc["calls"].play(DB["target"])  # sesli sohbete katıl
     await acc["calls"].record(DB["target"], RecordStream(True, AudioQuality.HIGH))
-    # Konuşma çıkışı: tek bir sürekli akış (FIFO), içine WAV başlığı + canlı PCM yazılır
-    if os.path.exists(GFIFO):
-        os.remove(GFIFO)
-    os.mkfifo(GFIFO)
-    fd = os.open(GFIFO, os.O_RDWR | os.O_NONBLOCK)
-    try:
-        fcntl.fcntl(fd, 1031, 1 << 16)  # F_SETPIPE_SZ: küçük tampon = düşük gecikme
-    except Exception:
-        pass
-    os.write(fd, wav_header(OUT_RATE))
-    CHAT["fd"] = fd
-    stream = MediaStream(GFIFO, audio_parameters=AudioQuality.HIGH,
-                         audio_flags=MediaStream.Flags.REQUIRED,
-                         video_flags=MediaStream.Flags.IGNORE)
     CHAT["on"] = True
     try:
-        await acc["calls"].resume(DB["target"])
+        await out_start()
     except Exception:
-        pass
-    CHAT["play_t"] = asyncio.ensure_future(acc["calls"].play(DB["target"], stream))
-
-    def _pdone(t):
-        if t.cancelled():
-            return
-        e = t.exception()
-        log("Hata" if e else "Bilgi",
-            f"çıkış akışı: {type(e).__name__}: {e}"[:220] if e else "çıkış akışı: play() döndü")
-    CHAT["play_t"].add_done_callback(_pdone)
-    CHAT["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session())]
+        CHAT["on"] = False
+        raise
+    CHAT["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session()),
+                     asyncio.ensure_future(g_super())]
     STATE["playing"] = key
 
 
