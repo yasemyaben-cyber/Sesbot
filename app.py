@@ -123,6 +123,8 @@ async def start_account(session):
             async def _upd(_, update):
                 name = type(update).__name__
                 CHAT["upd"][name] = CHAT["upd"].get(name, 0) + 1
+                if CHAT.get("on") and name not in ("StreamFrames", "UpdatedGroupCallParticipant"):
+                    log("Olay", f"{name}: {str(update)[:160]}")
                 if isinstance(update, StreamFrames):
                     if getattr(update, "direction", Direction.INCOMING) == Direction.INCOMING:
                         await on_frames(update)
@@ -605,6 +607,7 @@ async def g_recv(sess):
                 for p in mt.parts or []:
                     if p.inline_data and p.inline_data.data:
                         CHAT["out"] += p.inline_data.data
+                        CHAT["stat"]["gin"] += len(p.inline_data.data)
                         CHAT["last_audio"] = time.time()
             it = getattr(sc, "input_transcription", None)
             if it and it.text:
@@ -661,10 +664,11 @@ async def g_play():
     fd = CHAT["fd"]
     sil = bytes(FRAME)
     nxt = time.monotonic()
-    pend = None
+    pend, real = None, False
     while CHAT["on"]:
         if pend is None:
             out = CHAT["out"]
+            real = True
             if len(out) >= FRAME:
                 pend = bytes(out[:FRAME])
                 del out[:FRAME]
@@ -672,12 +676,14 @@ async def g_play():
                 pend = bytes(out) + bytes(FRAME - len(out))  # kuyruktaki son kırıntı
                 out.clear()
             else:
-                pend = sil
+                pend, real = sil, False
         try:
             os.write(fd, pend)
+            if real:
+                CHAT["stat"]["wout"] += len(pend)
             pend = None
         except BlockingIOError:
-            pass  # boru dolu: aynı parçayı bir sonraki turda dene
+            CHAT["stat"]["blk"] += 1  # boru dolu: ffmpeg okumuyor olabilir
         nxt += 0.02
         d = nxt - time.monotonic()
         if d > 0:
@@ -749,7 +755,7 @@ async def chat_start(request):
     v = d.get("voice")
     CHAT.update(voice=v if v in GEMINI_VOICES else GEMINI_VOICE,
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:1500],
-                log=[], stat={"n": 0, "rms": 0, "len": 0}, upd={}, ch=REC_CH, chk=False,
+                log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
                 ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE,
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
@@ -777,7 +783,19 @@ async def chat_start(request):
                          audio_flags=MediaStream.Flags.REQUIRED,
                          video_flags=MediaStream.Flags.IGNORE)
     CHAT["on"] = True
+    try:
+        await acc["calls"].resume(DB["target"])
+    except Exception:
+        pass
     CHAT["play_t"] = asyncio.ensure_future(acc["calls"].play(DB["target"], stream))
+
+    def _pdone(t):
+        if t.cancelled():
+            return
+        e = t.exception()
+        log("Hata" if e else "Bilgi",
+            f"çıkış akışı: {type(e).__name__}: {e}"[:220] if e else "çıkış akışı: play() döndü")
+    CHAT["play_t"].add_done_callback(_pdone)
     CHAT["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session())]
     STATE["playing"] = key
 
@@ -1120,7 +1138,7 @@ async function joinall(){const d=await call('/api/joinall',{keys:selKeys()});if(
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
- const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
+ const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div><div>🔊 Gemini sesi: ${st.gin||0} bayt • Telegram'a yazılan: ${st.wout||0} bayt • tıkalı: ${st.blk||0}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
  const d=await call('/api/chat/start',{persona:$('persona').value,voice:$('gvoice').value});
