@@ -78,9 +78,11 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
 BARGE_THRESHOLD = int(os.environ.get("BARGE_THRESHOLD", 1200))  # araya girme: bu seviyeden yüksek ses
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8109663867"))   # yönetici (@GercekHaydo): sözü her zaman geçer
 ADMIN_NAME = os.environ.get("ADMIN_NAME", "Haydo")
-LEAVE_RE = re.compile(r"\b(sesten|sesli\s*sohbetten|sohbetten|aramadan)\s*(cik|cikar|ciksana|cikin|ayril|git)\b"
-                      r"|\bbuse\s+(cik|ayril|git)\b")
-NAME_MODE = os.environ.get("NAME_MODE", "rt")  # cc: client_content, rt: realtime metin (ad notu yöntemi)
+BOT_NAMES = [x.strip() for x in os.environ.get("BOT_NAMES", "buse,sude").lower().split(",") if x.strip()]
+_NOT_ME = r"(?!cikiyor|ciktim|ciktin|ciktik|gidiyor|gittim)"  # "çıkıyorum" gibi kendi hakkında konuşmayı sayma
+LEAVE_RE = re.compile(r"\b(sesten|sesli\s*sohbetten|sohbetten|aramadan)\s*" + _NOT_ME + r"(cik|ayril|git)\w*"
+                      r"|\b(" + "|".join(map(re.escape, BOT_NAMES)) + r")\w*\s+" + _NOT_ME + r"(cik|ayril|git)\w*")
+NAME_MODE = os.environ.get("NAME_MODE", "cc")  # cc: client_content, rt: realtime metin (ad notu yöntemi)
 NAME_RULE = (" ÖNEMLİ: Konuşma sırasında araya [Konuşan: ad] biçiminde bir etiket girer; bu o an sana konuşan kişinin adıdır. "
              "Bu etiketi, etiket diye bir şey olduğunu, 'sistem notu' veya 'not' gibi sözleri asla söyleme. "
              "Biri 'ben kimim', 'adım ne', 'beni tanıyor musun' derse adını sanki kendi bilgin gibi doğal söyle "
@@ -733,7 +735,7 @@ def check_leave(text):
     """Yönetici 'sesten çık' derse bot cevabını verip sesli sohbetten ayrılır."""
     if CHAT.get("leave") or time.time() - CHAT.get("admin_t", 0.0) > 8:
         return
-    if LEAVE_RE.search(_norm(text)):
+    if LEAVE_RE.search(re.sub(r"[^\w\s]", " ", _norm(text))):
         CHAT["leave"] = time.time()
         log("Komut", "yönetici sesten çıkmasını istedi")
         asyncio.ensure_future(_leave_soon())
@@ -742,9 +744,9 @@ def check_leave(text):
 async def _leave_soon():
     t0 = time.time()
     try:
-        while CHAT["on"] and time.time() - t0 < 12:  # botun "Tamam efendim" cevabını bitirmesini bekle
+        while CHAT["on"] and time.time() - t0 < 10:  # botun "Tamam efendim" cevabını bitirmesini bekle
             await asyncio.sleep(0.3)
-            if CHAT.get("tc_t", 0.0) > t0 - 2.0 and not bot_busy():
+            if CHAT.get("tc_t", 0.0) > t0 and not bot_busy():
                 break
         await asyncio.sleep(0.3)
         await stop_chat()
@@ -802,8 +804,10 @@ async def g_recv(sess):
             if mt:
                 for p in mt.parts or []:
                     if p.inline_data and p.inline_data.data:
+                        if not CHAT.get("turn_audio") and time.time() - CHAT.get("ssrc_t", 0.0) < 0.4:
+                            CHAT["drop_audio"] = True  # kişi hâlâ konuşuyorken gelen cevap: nota verilmiş boş cevap, at
                         if CHAT.get("drop_audio"):
-                            continue  # yönetici araya girdi: eski cevabın kalanını çalma
+                            continue  # yönetici araya girdi / boş cevap: kalanını çalma
                         CHAT["out"] += p.inline_data.data
                         CHAT["stat"]["gin"] += len(p.inline_data.data)
                         CHAT["last_audio"] = time.time()
