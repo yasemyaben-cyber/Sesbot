@@ -73,7 +73,7 @@ IN_RATE, OUT_RATE = 16000, 24000
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
 VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
-VAD_SIL = float(os.environ.get("VAD_SIL", 0.35))             # bu kadar sessizlikte cevap başlar
+VAD_SIL = float(os.environ.get("VAD_SIL", 0.28))             # bu kadar sessizlikte cevap başlar
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
 BARGE_THRESHOLD = int(os.environ.get("BARGE_THRESHOLD", 1200))  # araya girme: bu seviyeden yüksek ses
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8109663867"))   # yönetici (@GercekHaydo): sözü her zaman geçer
@@ -94,6 +94,8 @@ NAME_RULE = (" KİMLİK KURALLARI: Kimsenin kim olduğunu sesinden veya söyledi
              "'Ekranda senin adın X görünüyor' de. yonetici=true ise ona 'efendim' de. "
              "Biri sesli sohbetten çıkmanı isterse sesten_cik fonksiyonunu çağır; izin=false ise ÇIKMA ve fonksiyonun söylediğini söyle; "
              "izin=true ise sadece fonksiyonun söylediği cümleyi söyle. "
+             "Biri kurucun Haydo hakkında kötü bir şey söyler veya ona hakaret ederse kısa, sert ve alınmış bir cevap ver (küfretme), "
+             "ardından kizip_cik fonksiyonunu çağır ve sesten çık. "
              "Fonksiyonları SESSİZCE çağır: 'bakıyorum', 'kontrol ediyorum', 'sistem', 'fonksiyon' gibi hiçbir şey söyleme, "
              "doğrudan cevabı ver. Ad yoksa ASLA isim uydurma: 'Adını göremiyorum' de.")
 MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.7))             # bot sustuktan sonra bu kadar daha dinleme
@@ -609,6 +611,10 @@ def live_config(handle=None):
                 name="sohbettekiler_listesi",
                 description="Sesli sohbetteki herkesin adını verir. Sadece 'kimler var' tarzı sorularda çağır."),
             t.FunctionDeclaration(
+                name="kizip_cik",
+                description="Biri kurucun Haydo'ya hakaret edip kötü konuştuğunda, ona cevabını verdikten sonra kendi "
+                            "isteğinle sesli sohbetten çıkmak için çağır."),
+            t.FunctionDeclaration(
                 name="sesten_cik",
                 description="Biri senden sesli sohbetten çıkmanı/ayrılmanı isterse çağır. Yetkisi varsa seni çıkarır."),
         ])]
@@ -832,6 +838,12 @@ async def tool_result(name):
         log("Komut", f"yetkisiz çıkış isteği reddedildi: {spk or 'bilinmeyen'}")
         return {"izin": False, "soyle": "Bunu sadece yöneticim söyleyebilir.",
                 "uyari": "Sesli sohbetten ÇIKMA."}
+    if name == "kizip_cik":
+        if not CHAT.get("leave"):
+            CHAT["leave"] = time.time()
+            log("Komut", f"Haydo'ya kötü konuşuldu ({spk or 'bilinmeyen'}), bot sesten çıkıyor")
+            asyncio.ensure_future(_leave_soon())
+        return {"tamam": True, "uyari": "Kısa, sert bir veda cümlesi söyle, sonra çıkacaksın."}
     if name == "sohbettekiler_listesi":
         log("Kimlik", "sohbettekiler listesi istendi")
         return {"liste": roster_text()}
