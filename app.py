@@ -2,6 +2,9 @@
 Web panelli Telegram sesli sohbet botu (Railway uyumlu)
 
 Ortam değişkenleri:
+  GEMINI_API_KEY     -> https://aistudio.google.com/apikey (ücretsiz)
+  GEMINI_MODEL       -> (opsiyonel) varsayılan: gemini-2.5-flash-native-audio-preview-12-2025
+  GEMINI_VOICE       -> (opsiyonel) varsayılan: Aoede
   API_ID, API_HASH   -> https://my.telegram.org
   PANEL_PASSWORD     -> web panel şifresi (kullanıcı adı boş bırakılabilir)
   DATA_DIR           -> kalıcı disk yolu (Railway Volume: /data)
@@ -29,6 +32,8 @@ from importlib.metadata import version as _pkgver
 from aiohttp import ClientSession, FormData, WSMsgType, web
 from pyrogram import Client
 from pyrogram.errors import SessionPasswordNeeded, UserAlreadyParticipant
+from google import genai
+from google.genai import types
 from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream, VideoQuality
 
@@ -47,7 +52,11 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", 8080))
 ELEVEN_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
 ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
-GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "Aoede")
+GEMINI_AFFECTIVE = os.environ.get("GEMINI_AFFECTIVE", "1") == "1"
+IN_RATE, OUT_RATE = 16000, 24000
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
 VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
@@ -59,9 +68,10 @@ FILL_TEXTS = ("Hımm...", "Bir saniye ya.", "Şey... bakayım.", "Ha, evet.", "D
 FILL_CACHE = {}  # (ses, model) -> [(dosya, süre)]
 MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")  # konuşma algılama eşiği
 DEFAULT_PERSONA = (
-    "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
-    "Türkçe konuş, en fazla 1 kısa cümle kur (en çok 15 kelime). Cevabında uygun yerlerde "
-    "[laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan."
+    "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe, günlük "
+    "konuşma diliyle konuş. Cevapların kısa olsun (1-2 cümle). Duygularını sesinle doğal "
+    "göster: sevinince coş, üzülünce yumuşa, komik olunca gül, şaşırınca şaşır. "
+    "Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma, 'yapay zekayım' deme."
 )
 
 import shutil
@@ -90,6 +100,7 @@ CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PER
         "spk": None, "nostream": False, "fills_on": True, "fill": [], "fill_last": None,
         "barge": True}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
+GFIFO = os.path.join("/tmp", "gemini_out.fifo")
 
 
 def save():
@@ -496,86 +507,6 @@ def looks_stereo(data):
     return diff < mean * 0.002
 
 
-def make_wav(pcm):
-    bio = io.BytesIO()
-    with wave.open(bio, "wb") as w:
-        w.setnchannels(CHAT["ch"])
-        w.setsampwidth(2)
-        w.setframerate(REC_RATE)
-        w.writeframes(pcm)
-    return bio.getvalue()
-
-
-async def groq_stt(wav):
-    fd = FormData()
-    fd.add_field("file", wav, filename="a.wav", content_type="audio/wav")
-    fd.add_field("model", WHISPER_MODEL)
-    fd.add_field("language", "tr")
-    fd.add_field("response_format", "json")
-    fd.add_field("temperature", "0")
-    fd.add_field("prompt", ("Türkçe günlük sohbet. " + CHAT["hint"])[:400])
-    async with ClientSession() as cs:
-        async with cs.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                           headers={"Authorization": f"Bearer {GROQ_KEY}"}, data=fd) as r:
-            d = await r.json()
-            if r.status != 200:
-                raise Exception(f"Groq STT {r.status}: {str(d)[:150]}")
-    return (d.get("text") or "").strip()
-
-
-HALLU = ("altyazı", "abone ol", "izlediğiniz", "sonraki videoda", "subtitles", "amara.org")
-
-
-async def groq_model():
-    if CHAT.get("llm"):
-        return CHAT["llm"]
-    pick = os.environ.get("GROQ_MODEL")
-    if not pick:
-        async with ClientSession() as cs:
-            async with cs.get("https://api.groq.com/openai/v1/models",
-                              headers={"Authorization": f"Bearer {GROQ_KEY}"}) as r:
-                d = await r.json()
-                if r.status != 200:
-                    raise Exception(f"Groq modeller {r.status}: {str(d)[:150]}")
-        ids = [m["id"] for m in d.get("data", [])]
-        for p in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant",
-                  "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
-            if p in ids:
-                pick = p
-                break
-        else:
-            skip = ("whisper", "guard", "tts", "playai", "orpheus", "distil")
-            ok = [i for i in ids if not any(k in i.lower() for k in skip)]
-            if not ok:
-                raise Exception("Groq hesabında uygun model bulunamadı")
-            pick = ok[0]
-    CHAT["llm"] = pick
-    CHAT["log"].append(["Model", pick])
-    return pick
-
-
-async def groq_chat(text):
-    msgs = [{"role": "system", "content": CHAT["persona"]}] + CHAT["hist"][-6:]
-    msgs.append({"role": "user", "content": text})
-    model = await groq_model()
-    extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
-    async with ClientSession() as cs:
-        async with cs.post("https://api.groq.com/openai/v1/chat/completions",
-                           headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                           json={"model": model, "messages": msgs,
-                                 "max_tokens": 700, "temperature": 0.8, **extra}) as r:
-            d = await r.json()
-            if r.status != 200:
-                raise Exception(f"Groq {r.status}: {str(d)[:150]}")
-    reply = (d["choices"][0]["message"].get("content") or "").strip()
-    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S).strip()
-    if not reply:
-        raise Exception(f"{model} boş cevap döndürdü")
-    CHAT["hist"] += [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
-    CHAT["hist"] = CHAT["hist"][-12:]
-    return reply
-
-
 async def eleven_speak(text, voice, model):
     async with ClientSession() as cs:
         async with cs.post(
@@ -597,362 +528,278 @@ async def speak(text, voice, model):
     return p, secs, "elevenlabs"
 
 
-STOP_RE = re.compile(r"\b(sus|kes|dur|sessiz|yeter|kapat)\b")
+
+# ---------- Gemini Live (ses -> ses, tek bağlantı) ----------
+GEMINI_VOICES = ("Aoede", "Kore", "Leda", "Zephyr", "Laomedeia", "Sulafat", "Callirrhoe",
+                 "Puck", "Charon", "Fenrir", "Orus", "Achird", "Enceladus", "Algieba")
+FRAME = 960  # 20 ms @ 24 kHz mono 16-bit = 960 bayt
 
 
-def _norm(t):
-    return re.sub(r"[^\w ]", "", t.replace("İ", "i").replace("I", "ı").lower()).strip()
+def wav_header(rate, ch=1):
+    """Sonsuz uzunlukta akış için WAV başlığı: ffmpeg FIFO'dan okurken biçimi tanır."""
+    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, ch, rate, rate * ch * 2, ch * 2, 16) +
+            b"data" + struct.pack("<I", 0xFFFFFFFF))
 
 
-async def stop_playback():
-    sp = CHAT.get("spk")
-    if sp and not sp.done():
-        sp.cancel()  # akan sesi kes
-    key, acc = current()
-    try:
-        await acc["calls"].pause(DB["target"])
-    except Exception:
-        pass
-    CHAT["until"] = 0.0
+def live_config(handle=None):
+    t = types
+    kw = dict(
+        response_modalities=["AUDIO"],
+        system_instruction=CHAT["persona"],
+        speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
+            prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=CHAT["voice"] or GEMINI_VOICE))),
+        input_audio_transcription=t.AudioTranscriptionConfig(),
+        output_audio_transcription=t.AudioTranscriptionConfig(),
+        context_window_compression=t.ContextWindowCompressionConfig(
+            sliding_window=t.SlidingWindow()),
+        session_resumption=t.SessionResumptionConfig(handle=handle),
+    )
+    if CHAT["aff"]:
+        kw["enable_affective_dialog"] = True  # duygusal ton uyumu (v1alpha gerekebilir)
+    return t.LiveConnectConfig(**kw)
 
 
-def _unread(fd):
-    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+def log(kind, text):
+    CHAT["log"].append([kind, text])
+    CHAT["log"] = CHAT["log"][-20:]
 
 
-async def _pump(text, voice, model, started):
-    """ElevenLabs sesini parça parça FIFO'ya yazar; ilk parça gelince konuşma başlar."""
-    key, acc = current()
-    path = os.path.join(MEDIA, f"spk_{int(time.time() * 1000)}.fifo")
-    fd = play_t = None
-    sent, t_first = 0, None
-    try:
-        os.mkfifo(path)
-        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+async def g_send(sess):
+    """Telegram'dan gelen sesi Gemini'ye yollar. Konuşma bitince sessizlik ekler ki Gemini bitişi algılasın."""
+    q = CHAT["inq"]
+    quiet_until = 0.0
+    while True:
         try:
-            fcntl.fcntl(fd, 1031, 1 << 20)  # F_SETPIPE_SZ: büyük tampon
-        except Exception:
-            pass
-        url = (f"https://api.elevenlabs.io/v1/text-to-speech/{voice or ELEVEN_VOICE}"
-               f"/stream?output_format=mp3_44100_128")
-        async with ClientSession() as cs:
-            async with cs.post(url, headers={"xi-api-key": ELEVEN_KEY},
-                               json={"text": text, "model_id": model}) as r:
-                if r.status != 200:
-                    raise Exception(f"ElevenLabs {r.status}: {(await r.text())[:150]}")
-                stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                                     video_flags=MediaStream.Flags.IGNORE)
+            chunk = await asyncio.wait_for(q.get(), 0.2)
+            quiet_until = time.time() + 3.0
+        except asyncio.TimeoutError:
+            if time.time() > quiet_until:
+                continue  # uzun süredir ses yok: boşuna jeton harcama
+            chunk = bytes(6400)  # 200 ms sessizlik @16 kHz
+        await sess.send_realtime_input(
+            audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}"))
+
+
+class _Reconnect(Exception):
+    pass
+
+
+async def g_recv(sess):
+    heard, said = [], []
+    while True:
+        async for m in sess.receive():
+            u = getattr(m, "session_resumption_update", None)
+            if u and getattr(u, "resumable", False) and getattr(u, "new_handle", None):
+                CHAT["handle"] = u.new_handle
+            if getattr(m, "go_away", None):
+                raise _Reconnect()  # bağlantı süresi doluyor: kaldığı yerden yeniden bağlan
+            sc = getattr(m, "server_content", None)
+            if not sc:
+                continue
+            if getattr(sc, "interrupted", False):
+                CHAT["out"].clear()  # araya girildi: bot hemen sussun
+                log("Komut", "araya girildi")
+            mt = getattr(sc, "model_turn", None)
+            if mt:
+                for p in mt.parts or []:
+                    if p.inline_data and p.inline_data.data:
+                        CHAT["out"] += p.inline_data.data
+                        CHAT["last_audio"] = time.time()
+            it = getattr(sc, "input_transcription", None)
+            if it and it.text:
+                heard.append(it.text)
+            ot = getattr(sc, "output_transcription", None)
+            if ot and ot.text:
+                said.append(ot.text)
+            if getattr(sc, "turn_complete", False) or getattr(sc, "interrupted", False):
+                if heard:
+                    log("Duyulan", "".join(heard).strip())
+                if said:
+                    log("Cevap", "".join(said).strip())
+                heard, said = [], []
+
+
+async def g_session():
+    """Gemini oturumunu açık tutar; süre dolunca/koparsa otomatik yeniden bağlanır."""
+    fails = 0
+    while CHAT["on"]:
+        try:
+            async with CHAT["gc"].aio.live.connect(model=GEMINI_MODEL,
+                                                   config=live_config(CHAT["handle"])) as sess:
+                fails = 0
+                log("Gemini", "bağlandı")
+                tasks = [asyncio.ensure_future(g_send(sess)), asyncio.ensure_future(g_recv(sess))]
                 try:
-                    await acc["calls"].resume(DB["target"])
-                except Exception:
-                    pass
-                play_t = asyncio.ensure_future(acc["calls"].play(DB["target"], stream))
-                CHAT["until"] = time.time() + 120  # konuşurken: araya girme/durdurma dinlenir
-                deadline = time.time() + 90
-                async for chunk in r.content.iter_chunked(4096):
-                    if play_t.done() and not play_t.cancelled() and play_t.exception():
-                        raise play_t.exception()
-                    off = 0
-                    while off < len(chunk):
-                        if time.time() > deadline:
-                            raise Exception("ses akışı zaman aşımı")
-                        try:
-                            off += os.write(fd, chunk[off:])
-                        except BlockingIOError:
-                            await asyncio.sleep(0.02)  # tampon dolu: bekle, parça atlama
-                    sent += len(chunk)
-                    if t_first is None:
-                        t_first = time.time()
-                        if not started.done():
-                            started.set_result(True)
-        if not sent:
-            raise Exception("ElevenLabs boş ses döndürdü")
-        CHAT["until"] = t_first + sent / 16000 + 1.0  # mp3 128kbps ~ 16000 bayt/sn
-        end = time.time() + sent / 16000 + 5
-        while time.time() < end and _unread(fd) > 0:  # ffmpeg okuyup bitirene kadar bekle
-            await asyncio.sleep(0.1)
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        if not started.done():
-            started.set_exception(e)
-        else:
-            CHAT["log"].append(["Hata", f"ses akışı: {type(e).__name__}: {e}"[:200]])
-            CHAT["until"] = 0.0
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)  # yazıcı kapanır -> ffmpeg dosya sonunu görür
-            except Exception:
-                pass
-        if play_t and not play_t.done():
-            await asyncio.sleep(0.5)
-            if not play_t.done():
-                play_t.cancel()
-        try:
-            os.remove(path)
-        except Exception:
-            pass
-
-
-async def speak_stream(text, voice, model):
-    """Akışlı konuşma: ilk ses parçası gelince döner, kalanı arka planda akar."""
-    old = CHAT.get("spk")
-    if old and not old.done():
-        old.cancel()
-    started = asyncio.get_running_loop().create_future()
-    task = asyncio.ensure_future(_pump(text, voice, model, started))
-    CHAT["spk"] = task
-
-    def _done(t):
-        if not started.done():
-            started.set_exception(Exception("ses akışı başlamadı"))
-    task.add_done_callback(_done)
-    await asyncio.wait_for(started, 20)
-
-
-async def play_file_reply(reply, t0, t1, t2):
-    """Yedek yol: sesi tamamen üretip dosya olarak çalar (akış çalışmazsa)."""
-    path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"])
-    t3 = time.time()
-    key, acc = current()
-    stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                         video_flags=MediaStream.Flags.IGNORE)
-    try:
-        await acc["calls"].resume(DB["target"])  # durdurulduysa devam ettir
-    except Exception:
-        pass
-    await acc["calls"].play(DB["target"], stream)
-    t4 = time.time()
-    CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
-                                f"ses üretme {t3-t2:.1f}s • oynatma {t4-t3:.1f}s • {via} (dosya)"])
-    CHAT["until"] = time.time() + secs + 1.0  # konuşurken dinleme
-    old, STATE["file"] = STATE["file"], path
-    if old and old != path and os.path.exists(old):
-        os.remove(old)
-
-
-async def gen_fillers(voice, model):
-    """Dolgu seslerini (hımm, bir saniye...) önceden üretir; aynı ses/model için tekrar kullanılır."""
-    ck = (voice or ELEVEN_VOICE, model)
-    lst = FILL_CACHE.setdefault(ck, [])
-    CHAT["fill"] = lst
-    if lst:
-        return
-    warned = False
-    for t in FILL_TEXTS:
-        try:
-            p, secs = await eleven_speak(t, voice, model)
-            lst.append((p, secs))
-        except Exception as e:
-            if not warned:
-                CHAT["log"].append(["Uyarı", f"dolgu sesi üretilemedi: {str(e)[:100]}"])
-                warned = True
-
-
-async def delayed_filler(fs):
-    await asyncio.sleep(0.7)  # cevap bu sürede hazırsa dolgu hiç çalmaz
-    cands = [f for f in CHAT["fill"] if f[0] != CHAT.get("fill_last")] or list(CHAT["fill"])
-    if not cands:
-        return
-    path, secs = random.choice(cands)
-    fs["started"] = True
-    CHAT["fill_last"] = path
-    key, acc = current()
-    try:
-        await acc["calls"].resume(DB["target"])
-    except Exception:
-        pass
-    stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                         video_flags=MediaStream.Flags.IGNORE)
-    await acc["calls"].play(DB["target"], stream)
-    fs["end"] = time.time() + secs
-    CHAT["until"] = fs["end"] + 0.3
-
-
-async def finish_filler(task, fs):
-    if not fs["started"]:
-        task.cancel()  # cevap erken geldi, dolguya gerek yok
-        return
-    try:
-        await asyncio.wait_for(asyncio.shield(task), 5)
-    except Exception:
-        pass
-    wait = fs["end"] - time.time()
-    if wait > 0:
-        await asyncio.sleep(wait)  # dolgu bitsin, cevap üstüne binmesin
-
-
-async def respond(pcm, playing=False):
-    try:
-        pcm = pcm[: len(pcm) // 2 * 2]
-        rms = audioop.rms(pcm, 2)
-        if 0 < rms < 3000:  # sessiz sesleri yükselt
-            pcm = audioop.mul(pcm, 2, min(8.0, 3000 / rms))
-        t0 = time.time()
-        text = await groq_stt(make_wav(pcm))
-        t1 = time.time()
-        low = text.lower()
-        if len(text) < 3 or (len(text) < 80 and any(k in low for k in HALLU)):
-            if text:
-                CHAT["log"].append(["Yok sayıldı", text])
-            return
-        n = _norm(text)
-        if STOP_RE.search(n) and len(n.split()) <= 4:  # "sus", "sesini kes", "dur"...
-            await stop_playback()
-            CHAT["log"].append(["Komut", f"durduruldu ({text})"])
-            return
-        if playing:
-            return  # bot konuşurken sadece durdurma komutu dinlenir
-        if CHAT["last_reply"] and difflib.SequenceMatcher(None, n, CHAT["last_reply"]).ratio() > 0.55:
-            CHAT["log"].append(["Yankı", f"yok sayıldı ({text})"])
-            return
-        if n == CHAT["last_text"] and time.time() - CHAT["last_t"] < 15:
-            return
-        CHAT["last_text"], CHAT["last_t"] = n, time.time()
-        CHAT["log"].append(["Duyulan", text])
-        fs = {"started": False, "end": 0.0}
-        filler_t = None
-        if CHAT.get("fills_on") and CHAT.get("fill"):
-            filler_t = asyncio.ensure_future(delayed_filler(fs))
-        try:
-            reply = await groq_chat(text)
-        except BaseException:
-            if filler_t:
-                filler_t.cancel()
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        t.result()
+                finally:
+                    for t in tasks:
+                        t.cancel()
+        except asyncio.CancelledError:
             raise
-        if filler_t:
-            await finish_filler(filler_t, fs)
-        t2 = time.time()
-        CHAT["last_reply"] = _norm(re.sub(r"\[[a-zA-Z ]+\]", "", reply))
-        CHAT["log"].append(["Cevap", reply])
-        try:
-            if CHAT.get("nostream"):
-                raise Exception("akış kapalı")
-            await speak_stream(reply, CHAT["voice"], CHAT["model"])
-            t3 = time.time()
-            CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
-                                        f"ilk ses {t3-t2:.1f}s • akış"])
+        except _Reconnect:
+            log("Gemini", "yeniden bağlanıyor (süre doldu)")
         except Exception as e:
-            if str(e).startswith("ElevenLabs 4"):
-                CHAT["nostream"] = True  # bu model/ses akışı desteklemiyor: dosyaya geç
-            if str(e) != "akış kapalı":
-                CHAT["log"].append(["Uyarı", f"akış olmadı, dosya yöntemi: {str(e)[:100]}"])
-            await play_file_reply(reply, t0, t1, t2)
-    except Exception as e:
-        CHAT["log"].append(["Hata", f"{type(e).__name__}: {e}"[:200]])
-    finally:
-        CHAT["log"] = CHAT["log"][-20:]
-        CHAT["busy"] = False
+            fails += 1
+            msg = f"{type(e).__name__}: {e}"[:220]
+            if CHAT["aff"] and fails == 1 and "ffective" in msg:
+                CHAT["aff"] = False  # bu model duygu modunu desteklemiyor: onsuz dene
+                log("Uyarı", "duygu modu kapatıldı")
+                continue
+            log("Hata", msg)
+            if fails >= 5:
+                log("Hata", "Gemini'ye bağlanılamıyor, sohbet durduruldu (anahtar/kota?)")
+                CHAT["on"] = False
+                break
+            await asyncio.sleep(min(2 * fails, 8))
+
+
+async def g_play():
+    """Gemini'nin 24 kHz sesini gerçek zamanlı FIFO'ya yazar; ses yokken sessizlik basar (akış kopmasın)."""
+    fd = CHAT["fd"]
+    sil = bytes(FRAME)
+    nxt = time.monotonic()
+    pend = None
+    while CHAT["on"]:
+        if pend is None:
+            out = CHAT["out"]
+            if len(out) >= FRAME:
+                pend = bytes(out[:FRAME])
+                del out[:FRAME]
+            elif out and time.time() - CHAT["last_audio"] > 0.15:
+                pend = bytes(out) + bytes(FRAME - len(out))  # kuyruktaki son kırıntı
+                out.clear()
+            else:
+                pend = sil
+        try:
+            os.write(fd, pend)
+            pend = None
+        except BlockingIOError:
+            pass  # boru dolu: aynı parçayı bir sonraki turda dene
+        nxt += 0.02
+        d = nxt - time.monotonic()
+        if d > 0:
+            await asyncio.sleep(d)
+        else:
+            nxt = time.monotonic()
 
 
 async def on_frames(update):
     try:
         await _on_frames(update)
     except Exception as e:
-        CHAT["log"].append(["Hata", f"dinleyici: {type(e).__name__}: {e}"[:200]])
-        CHAT["log"] = CHAT["log"][-20:]
+        log("Hata", f"dinleyici: {type(e).__name__}: {e}"[:200])
 
 
 async def _on_frames(update):
-    if CHAT["on"]:  # tanı bilgisi: ses geliyor mu, seviyesi ne?
-        for fr in getattr(update, "frames", []):
-            d = fr.frame[: len(fr.frame) // 2 * 2]
-            CHAT["stat"]["n"] += 1
-            CHAT["stat"]["len"] = len(fr.frame)
-            if d:
-                CHAT["stat"]["rms"] = max(audioop.rms(d, 2), CHAT["stat"]["rms"] // 2)
-    if not CHAT["on"] or CHAT["busy"]:
+    if not CHAT["on"]:
         return
+    now = time.time()
     for fr in getattr(update, "frames", []):
         data = fr.frame[: len(fr.frame) // 2 * 2]
         if not data:
             continue
-        b = CHAT["bufs"].setdefault(fr.ssrc, {"pcm": bytearray(), "speech": 0.0,
-                                              "sil": 0.0, "pre": bytearray()})
-        if not CHAT["chk"] and audioop.rms(data, 2) > VAD_THRESHOLD:
+        lvl = audioop.rms(data, 2)
+        CHAT["stat"]["n"] += 1
+        CHAT["stat"]["len"] = len(fr.frame)
+        CHAT["stat"]["rms"] = max(lvl, CHAT["stat"]["rms"] // 2)
+        if not CHAT["chk"] and lvl > VAD_THRESHOLD:
             CHAT["chk"] = True
             if CHAT["ch"] == 1 and looks_stereo(data):
                 CHAT["ch"] = 2
-            CHAT["log"].append(["Ses biçimi", f'{CHAT["ch"]} kanal, {REC_RATE} Hz'])
-        dur = len(data) / (2 * CHAT["ch"] * REC_RATE)
-        if CHAT.get("barge") and time.time() < CHAT["until"]:
-            if audioop.rms(data, 2) > BARGE_THRESHOLD:
-                b["loud"] = b.get("loud", 0.0) + dur
-                if b["loud"] >= BARGE_MIN:  # bot konuşurken kullanıcı net konuşuyor: sus
-                    b["loud"] = 0.0
-                    CHAT["log"].append(["Komut", "araya girildi, bot sustu"])
-                    asyncio.ensure_future(stop_playback())
-            else:
-                b["loud"] = max(0.0, b.get("loud", 0.0) - dur * 0.5)
-        else:
-            b["loud"] = 0.0
-        if audioop.rms(data, 2) > VAD_THRESHOLD:
-            if not b["pcm"]:
-                b["pcm"] += b["pre"]  # konuşmanın ilk hecesi kesilmesin
-                b["pre"] = bytearray()
-            b["pcm"] += data
-            b["speech"] += dur
-            b["sil"] = 0.0
-        elif b["pcm"]:
-            b["pcm"] += data
-            b["sil"] += dur
-        else:
-            b["pre"] += data
-            b["pre"] = b["pre"][-(2 * CHAT["ch"] * REC_RATE * 3 // 10):]
-        if b["pcm"] and (b["sil"] >= VAD_SIL or b["speech"] >= 20):
-            seg, sp = bytes(b["pcm"]), b["speech"]
-            b["pcm"], b["speech"], b["sil"] = bytearray(), 0.0, 0.0
-            if sp >= 0.6 and not CHAT["busy"]:
-                CHAT["busy"] = True
-                asyncio.ensure_future(respond(seg, time.time() < CHAT["until"]))
+            log("Ses biçimi", f'{CHAT["ch"]} kanal, {REC_RATE} Hz')
+        # Birden çok kişi varsa sesler karışmasın: konuşan ilk kişiye kilitlen
+        if CHAT["ssrc"] is None or now - CHAT["ssrc_t"] > 1.5:
+            if lvl > VAD_THRESHOLD and fr.ssrc != CHAT["ssrc"]:
+                CHAT["ssrc"], CHAT["rs"] = fr.ssrc, None
+            elif CHAT["ssrc"] is None:
+                continue
+        if fr.ssrc != CHAT["ssrc"]:
+            continue
+        if lvl > VAD_THRESHOLD:
+            CHAT["ssrc_t"] = now
+        if CHAT["ch"] == 2:
+            data = audioop.tomono(data, 2, 0.5, 0.5)
+        data, CHAT["rs"] = audioop.ratecv(data, 2, 1, REC_RATE, IN_RATE, CHAT["rs"])
+        q = CHAT["inq"]
+        if q.qsize() > 100:
+            try:
+                q.get_nowait()  # gecikme birikmesin
+            except asyncio.QueueEmpty:
+                pass
+        q.put_nowait(data)
 
 
 @api
 async def chat_start(request):
     if not CHAT_OK:
         raise Exception("Bu py-tgcalls sürümü ses kaydını desteklemiyor")
-    if not GROQ_KEY:
-        raise Exception("GROQ_API_KEY ayarlı değil")
-    if not ELEVEN_KEY:
-        raise Exception("ELEVENLABS_API_KEY ayarlı değil")
+    if not GEMINI_KEY:
+        raise Exception("GEMINI_API_KEY ayarlı değil (aistudio.google.com/apikey)")
     key, acc = current()
     if not acc:
         raise Exception("Önce hesap ekle")
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
+    if CHAT["on"]:
+        raise Exception("Sohbet zaten açık")
     d = await request.json()
-    CHAT.update(voice=d.get("voice") or None,
-                model=d.get("model") if d.get("model") in MODELS else "eleven_v3",
-                persona=(d.get("persona") or DEFAULT_PERSONA)[:800],
-                log=[], hist=[], bufs={}, busy=False, until=0.0,
-                stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False,
-                hint=(d.get("hint") or "")[:200],
-                last_reply="", last_text="", last_t=0.0,
-                spk=None, nostream=False, fill=[], fill_last=None,
-                fills_on=bool(d.get("fills", True)), barge=bool(d.get("barge", True)))
-    CHAT["upd"] = {}
+    v = d.get("voice")
+    CHAT.update(voice=v if v in GEMINI_VOICES else GEMINI_VOICE,
+                persona=(d.get("persona") or DEFAULT_PERSONA)[:1500],
+                log=[], stat={"n": 0, "rms": 0, "len": 0}, upd={}, ch=REC_CH, chk=False,
+                inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE,
+                gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
     vers = []
-    for p in ("py-tgcalls", "ntgcalls", "kurigram"):
+    for p in ("py-tgcalls", "ntgcalls", "kurigram", "google-genai"):
         try:
             vers.append(f"{p} {_pkgver(p)}")
         except Exception:
             pass
-    CHAT["log"].append(["Sürüm", ", ".join(vers)])
+    log("Sürüm", ", ".join(vers))
     await acc["calls"].play(DB["target"])  # sesli sohbete katıl
     await acc["calls"].record(DB["target"], RecordStream(True, AudioQuality.HIGH))
+    # Konuşma çıkışı: tek bir sürekli akış (FIFO), içine WAV başlığı + canlı PCM yazılır
+    if os.path.exists(GFIFO):
+        os.remove(GFIFO)
+    os.mkfifo(GFIFO)
+    fd = os.open(GFIFO, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        fcntl.fcntl(fd, 1031, 1 << 16)  # F_SETPIPE_SZ: küçük tampon = düşük gecikme
+    except Exception:
+        pass
+    os.write(fd, wav_header(OUT_RATE))
+    CHAT["fd"] = fd
+    stream = MediaStream(GFIFO, audio_parameters=AudioQuality.HIGH,
+                         audio_flags=MediaStream.Flags.REQUIRED,
+                         video_flags=MediaStream.Flags.IGNORE)
     CHAT["on"] = True
+    CHAT["play_t"] = asyncio.ensure_future(acc["calls"].play(DB["target"], stream))
+    CHAT["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session())]
     STATE["playing"] = key
-    if CHAT["fills_on"]:
-        asyncio.ensure_future(gen_fillers(CHAT["voice"], CHAT["model"]))
 
 
 @api
 async def chat_stop(request):
     CHAT["on"] = False
-    sp = CHAT.get("spk")
-    if sp and not sp.done():
-        sp.cancel()
+    for t in CHAT.get("tasks", []) + [CHAT.get("play_t")]:
+        if t and not t.done():
+            t.cancel()
+    CHAT["tasks"] = []
+    fd = CHAT.get("fd")
+    if fd is not None:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        CHAT["fd"] = None
+    try:
+        os.remove(GFIFO)
+    except Exception:
+        pass
     key = STATE["playing"]
     if key in ACC:
         try:
@@ -962,6 +809,7 @@ async def chat_stop(request):
         if key in STATE["all"]:
             STATE["all"].remove(key)
     STATE["playing"] = None
+
 
 
 @api
@@ -1125,19 +973,16 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
  <div class="card"><h2>🗣 Metni oku</h2>
   <textarea id="ttsText" rows="4" maxlength="1500" placeholder="Sesli sohbette okunacak metni yaz..."></textarea>
   <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option><option value="eleven_flash_v2_5">Hızlı (en az gecikme, etiket yok)</option></select>
-  <label class="f">ElevenLabs sesi</label><select id="voice"><option value="">Varsayılan ses</option></select>
+  <label class="f">ElevenLabs sesi (sadece "Metni oku" için, opsiyonel)</label><select id="voice"><option value="">Varsayılan ses</option></select>
   <button onclick="speak()">🗣 Oku</button>
   <div class="hint">v3 modelinde İngilizce etiketler çalışır: [sad], [whispers], [laughs], [excited], [sighs]. Örn: [sad] Bugün çok yorgunum.</div>
  </div>
- <div class="card"><h2>🤖 Sohbet modu</h2>
-  <div class="hint">Sesli sohbette sana cevap verir: dinler, anlar, ElevenLabs sesiyle konuşur. Model ve ses yukarıdaki "Metni oku" kartından seçilir.</div>
+ <div class="card"><h2>🤖 Sohbet modu (Gemini Live)</h2>
+  <div class="hint">Sesli sohbette seni dinler ve doğrudan sesle cevap verir (Gemini ücretsiz API). Duyguyu kendisi yansıtır, konuşurken araya girebilirsin.</div>
+  <label class="f">Gemini sesi</label>
+  <select id="gvoice"><option value="Aoede">Aoede</option><option value="Kore">Kore</option><option value="Leda">Leda</option><option value="Zephyr">Zephyr</option><option value="Laomedeia">Laomedeia</option><option value="Sulafat">Sulafat</option><option value="Callirrhoe">Callirrhoe</option><option value="Puck">Puck</option><option value="Charon">Charon</option><option value="Fenrir">Fenrir</option><option value="Orus">Orus</option><option value="Achird">Achird</option><option value="Enceladus">Enceladus</option><option value="Algieba">Algieba</option></select>
   <label class="f">Karakter / talimat</label>
-  <textarea id="persona" rows="4" maxlength="800">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe konuş, en fazla 1 kısa cümle kur (en çok 15 kelime). Cevabında uygun yerlerde [laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan.</textarea>
-  <label class="f">Sık geçen isim / kelimeler (daha doğru anlaması için)</label>
-  <input id="hint" placeholder="Örn: Aylin, Zeynep, Telegram">
-  <label class="f" style="display:flex;gap:10px;align-items:center;color:var(--tx)"><input type="checkbox" id="fills" checked style="width:auto;margin:0">Dolgu sesleri (hımm, bir saniye ya...)</label>
-  <label class="f" style="display:flex;gap:10px;align-items:center;color:var(--tx)"><input type="checkbox" id="barge" checked style="width:auto;margin:0">Araya girme (ben konuşunca bot sussun)</label>
-  <div class="hint">Araya girme için kulaklık kullan. Hoparlörde botun kendi sesi mikrofona karışıp onu susturabilir; öyle olursa kapat.</div>
+  <textarea id="persona" rows="5" maxlength="1500">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe, günlük konuşma diliyle konuş. Cevapların kısa olsun (1-2 cümle). Duygularını sesinle doğal göster: sevinince coş, üzülünce yumuşa, komik olunca gül, şaşırınca şaşır. Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma.</textarea>
   <button id="chatbtn" onclick="chatToggle()">🤖 Sohbeti başlat</button>
   <div id="chatlog" class="hint"></div>
  </div>
@@ -1278,7 +1123,7 @@ function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'�
  const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
- const d=await call('/api/chat/start',{persona:$('persona').value,hint:$('hint').value,voice:$('voice').value,model:$('model').value,fills:$('fills').checked,barge:$('barge').checked});
+ const d=await call('/api/chat/start',{persona:$('persona').value,voice:$('gvoice').value});
  if(d){toast('🤖 Dinliyor, konuşabilirsin');load()}}
 setInterval(async()=>{if(!(S.chat&&S.chat.on))return;try{const r=await fetch('/api/state');const d=await r.json();if(!d.error){S.chat=d.chat;renderChat()}}catch(e){}},3000);
 async function loadVoices(){
