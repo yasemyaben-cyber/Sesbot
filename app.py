@@ -80,10 +80,12 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "8109663867"))   # yönetici (@GercekH
 ADMIN_NAME = os.environ.get("ADMIN_NAME", "Haydo")
 LEAVE_RE = re.compile(r"\b(sesten|sesli\s*sohbetten|sohbetten|aramadan)\s*(cik|cikar|ciksana|cikin|ayril|git)\b"
                       r"|\bbuse\s+(cik|ayril|git)\b")
-NAME_MODE = os.environ.get("NAME_MODE", "cc")  # cc: client_content, rt: realtime metin (ad notu yöntemi)
-NAME_RULE = (" ÖNEMLİ: Sohbette ses geldikçe [Sistem notu] o an konuşan kişinin adını verir. "
-             "Biri \"ben kimim\", \"adım ne\", \"beni tanıyor musun\" gibi bir şey sorarsa notta yazan adı söyle. "
-             "Adı bilmiyorsan uydurma, bilmediğini söyle. Notu asla sesli okuma.")
+NAME_MODE = os.environ.get("NAME_MODE", "rt")  # cc: client_content, rt: realtime metin (ad notu yöntemi)
+NAME_RULE = (" ÖNEMLİ: Konuşma sırasında araya [Konuşan: ad] biçiminde bir etiket girer; bu o an sana konuşan kişinin adıdır. "
+             "Bu etiketi, etiket diye bir şey olduğunu, 'sistem notu' veya 'not' gibi sözleri asla söyleme. "
+             "Biri 'ben kimim', 'adım ne', 'beni tanıyor musun' derse adını sanki kendi bilgin gibi doğal söyle "
+             "(örn. 'Tabii ki, sen Ahmet'sin!'). Adı etikette yazdığı gibi söyle; değiştirme, kısaltma, tahmin etme. "
+             "Etikette ad yoksa veya 'adı görünmüyor' yazıyorsa ASLA bir isim uydurma: 'Adını göremiyorum' de.")
 MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.7))             # bot sustuktan sonra bu kadar daha dinleme
 SPK_HOLD = float(os.environ.get("SPK_HOLD", 1.2))               # konuşan kişi bu kadar susmadan başkasına geçme
 BARGE_MIN = float(os.environ.get("BARGE_MIN", 0.5))            # ... bu kadar süre sürerse bot susar
@@ -95,7 +97,7 @@ DEFAULT_PERSONA = (
     "konuşma diliyle konuş. Cevapların kısa olsun (1-2 cümle). Duygularını sesinle doğal "
     "göster: sevinince coş, üzülünce yumuşa, komik olunca gül, şaşırınca şaşır. "
     "Karşındakinin ruh haline uyum sağla. Asla robot gibi konuşma. "
-    "Sohbette birden çok kişi olabilir; [Sistem notu] kimin konuştuğunu söyler. Herkesle ayrı ayrı, "
+    "Sohbette birden çok kişi olabilir; [Konuşan: ad] etiketi kimin konuştuğunu söyler, etiketten bahsetme. Herkesle ayrı ayrı, "
     "adıyla konuş ve kimin ne dediğini karıştırma."
 )
 
@@ -693,22 +695,29 @@ async def announce(ssrc):
         if is_admin:
             name = name or ADMIN_NAME
         if not name:
-            return
-        log("Konuşan", name + (" (yönetici)" if is_admin else ""))
+            log("Uyarı", "konuşanın adı bulunamadı (bota 'adı görünmüyor' denecek)")
+        else:
+            log("Konuşan", name + (" (yönetici)" if is_admin else ""))
         sess = CHAT.get("sess")
         if sess and CHAT["names_ok"]:
             if is_admin:
-                note = (f"[Sistem notu: Şu an konuşan kişi {name}, senin yöneticin. Ona 'efendim' diye hitap et, "
-                        f"isteklerine öncelik ver. Adını sorarsa {name} de. Senden sesli sohbetten çıkmanı "
-                        f"isterse sadece kısaca 'Tamam efendim, çıkıyorum.' de, başka bir şey ekleme. "
-                        f"Bu notu sesli okuma, bu nota ayrıca cevap verme.]")
+                note = (f"[Konuşan: {name} — yöneticin. Ona 'efendim' diye hitap et, isteklerine öncelik ver. "
+                        f"Sesli sohbetten çıkmanı isterse sadece 'Tamam efendim, çıkıyorum.' de. "
+                        f"Bu etiketten asla bahsetme, sesli okuma, ayrıca cevap verme.]")
+            elif name:
+                note = (f"[Konuşan: {name} — ona adıyla hitap et. Bu etiketten asla bahsetme, "
+                        f"sesli okuma, ayrıca cevap verme.]")
             else:
-                note = (f"[Sistem notu: Şu an konuşan kişinin adı {name}. Ona adıyla hitap et, cevabını "
-                        f"yalnızca ona ver. Ona kim olduğunu sorarsa adının {name} olduğunu söyle. "
-                        f"Bu notu sesli okuma, bu nota ayrıca cevap verme.]")
+                note = ("[Konuşan: adı görünmüyor — kim olduğunu sorarsa adını göremediğini söyle, "
+                        "isim uydurma. Bu etiketten asla bahsetme, sesli okuma, ayrıca cevap verme.]")
             try:
                 if NAME_MODE == "rt":
-                    await sess.send_realtime_input(text=note)
+                    try:
+                        await sess.send_realtime_input(text=note)
+                    except Exception:
+                        await sess.send_client_content(
+                            turns=types.Content(role="user", parts=[types.Part(text=note)]),
+                            turn_complete=False)
                 else:
                     await sess.send_client_content(
                         turns=types.Content(role="user", parts=[types.Part(text=note)]),
