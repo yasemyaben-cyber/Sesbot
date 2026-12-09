@@ -76,6 +76,16 @@ VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
 VAD_SIL = float(os.environ.get("VAD_SIL", 0.6))             # bu kadar sessizlikte cevap başlar
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
 BARGE_THRESHOLD = int(os.environ.get("BARGE_THRESHOLD", 1200))  # araya girme: bu seviyeden yüksek ses
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "8109663867"))   # yönetici (@GercekHaydo): sözü her zaman geçer
+ADMIN_NAME = os.environ.get("ADMIN_NAME", "Haydo")
+LEAVE_RE = re.compile(r"\b(sesten|sesli\s*sohbetten|sohbetten|aramadan)\s*(cik|cikar|ciksana|cikin|ayril|git)\b"
+                      r"|\bbuse\s+(cik|ayril|git)\b")
+NAME_MODE = os.environ.get("NAME_MODE", "cc")  # cc: client_content, rt: realtime metin (ad notu yöntemi)
+NAME_RULE = (" ÖNEMLİ: Sohbette ses geldikçe [Sistem notu] o an konuşan kişinin adını verir. "
+             "Biri \"ben kimim\", \"adım ne\", \"beni tanıyor musun\" gibi bir şey sorarsa notta yazan adı söyle. "
+             "Adı bilmiyorsan uydurma, bilmediğini söyle. Notu asla sesli okuma.")
+MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.7))             # bot sustuktan sonra bu kadar daha dinleme
+SPK_HOLD = float(os.environ.get("SPK_HOLD", 1.2))               # konuşan kişi bu kadar susmadan başkasına geçme
 BARGE_MIN = float(os.environ.get("BARGE_MIN", 0.5))            # ... bu kadar süre sürerse bot susar
 FILL_TEXTS = ("Hımm...", "Bir saniye ya.", "Şey... bakayım.", "Ha, evet.", "Dur bi' düşüneyim.")
 FILL_CACHE = {}  # (ses, model) -> [(dosya, süre)]
@@ -566,7 +576,7 @@ def live_config(handle=None):
     t = types
     kw = dict(
         response_modalities=["AUDIO"],
-        system_instruction=CHAT["persona"],
+        system_instruction=CHAT["persona"] + NAME_RULE,
         speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
             prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=CHAT["voice"] or GEMINI_VOICE))),
         input_audio_transcription=t.AudioTranscriptionConfig(),
@@ -586,6 +596,19 @@ def live_config(handle=None):
 def log(kind, text):
     CHAT["log"].append([kind, text])
     CHAT["log"] = CHAT["log"][-20:]
+
+
+def bot_busy():
+    """Bot konuşuyor (veya yeni bitirdi) mü? O sırada gelen sesler yok sayılır ki
+    Gemini onları sıraya alıp ikinci/üçüncü bir cevap vermesin."""
+    now = time.time()
+    ta = CHAT.get("turn_audio", False)
+    if ta and now - CHAT.get("last_audio", 0.0) > 3.0 and not CHAT["out"]:
+        ta = CHAT["turn_audio"] = False  # turn_complete gelmediyse takılı kalma
+    if CHAT["out"] or ta:
+        CHAT["mute_until"] = now + MUTE_TAIL
+        return True
+    return now < CHAT.get("mute_until", 0.0)
 
 
 def _clean_name(s):
@@ -630,31 +653,66 @@ async def lookup_name(ssrc):
         for p in res.participants:
             seen.append(p.source)
             if (p.source & 0xFFFFFFFF) == (ssrc & 0xFFFFFFFF):
-                return _peer_name(p.peer, res)
+                return _peer_name(p.peer, res), getattr(p.peer, "user_id", None)
     raise Exception(f"ssrc {ssrc} eşleşmedi, sohbetteki kaynaklar: {seen[:6]}")
+
+
+def _norm(s):
+    return (s or "").translate(str.maketrans("İIıÖöÜüŞşÇçĞğ", "iiioouussccgg")).lower()
+
+
+async def resolve(ssrc):
+    """ssrc -> (ad, user_id). Başarısız olursa 5 sn sonra yeniden dener."""
+    c = CHAT["ids"].get(ssrc)
+    if c and (c[0] or c[1] or time.time() - c[2] < 5):
+        return c[0], c[1]
+    ev = CHAT["resolving"].get(ssrc)
+    if ev:
+        await ev.wait()
+        c = CHAT["ids"].get(ssrc)
+        return (c[0], c[1]) if c else (None, None)
+    ev = CHAT["resolving"][ssrc] = asyncio.Event()
+    try:
+        name, uid = await asyncio.wait_for(lookup_name(ssrc), 4)
+        CHAT["ids"][ssrc] = (_clean_name(name) or None, uid, time.time())
+    except Exception as e:
+        CHAT["ids"][ssrc] = (None, None, time.time())
+        log("Uyarı", f"ad çözülemedi: {type(e).__name__}: {e}"[:230])
+    finally:
+        ev.set()
+        CHAT["resolving"].pop(ssrc, None)
+    c = CHAT["ids"][ssrc]
+    return c[0], c[1]
 
 
 async def announce(ssrc):
     """Konuşan kişi değişince adını bulur ve Gemini'ye not olarak iletir."""
     try:
-        if ssrc not in CHAT["names"]:
-            try:
-                CHAT["names"][ssrc] = _clean_name(await asyncio.wait_for(lookup_name(ssrc), 4)) or None
-            except Exception as e:
-                CHAT["names"][ssrc] = None
-                log("Uyarı", f"ad çözülemedi: {type(e).__name__}: {e}"[:230])
-        name = CHAT["names"][ssrc]
+        name, uid = await resolve(ssrc)
+        is_admin = uid == ADMIN_ID
+        if is_admin:
+            name = name or ADMIN_NAME
         if not name:
             return
-        log("Konuşan", name)
+        log("Konuşan", name + (" (yönetici)" if is_admin else ""))
         sess = CHAT.get("sess")
         if sess and CHAT["names_ok"]:
-            note = (f"[Sistem notu: Şu an sana {name} konuşuyor. Ona adıyla hitap et ve cevabını "
-                    f"yalnızca ona ver. Bu notu sesli okuma.]")
+            if is_admin:
+                note = (f"[Sistem notu: Şu an konuşan kişi {name}, senin yöneticin. Ona 'efendim' diye hitap et, "
+                        f"isteklerine öncelik ver. Adını sorarsa {name} de. Senden sesli sohbetten çıkmanı "
+                        f"isterse sadece kısaca 'Tamam efendim, çıkıyorum.' de, başka bir şey ekleme. "
+                        f"Bu notu sesli okuma, bu nota ayrıca cevap verme.]")
+            else:
+                note = (f"[Sistem notu: Şu an konuşan kişinin adı {name}. Ona adıyla hitap et, cevabını "
+                        f"yalnızca ona ver. Ona kim olduğunu sorarsa adının {name} olduğunu söyle. "
+                        f"Bu notu sesli okuma, bu nota ayrıca cevap verme.]")
             try:
-                await sess.send_client_content(
-                    turns=types.Content(role="user", parts=[types.Part(text=note)]),
-                    turn_complete=False)
+                if NAME_MODE == "rt":
+                    await sess.send_realtime_input(text=note)
+                else:
+                    await sess.send_client_content(
+                        turns=types.Content(role="user", parts=[types.Part(text=note)]),
+                        turn_complete=False)
             except Exception as e:
                 CHAT["names_ok"] = False
                 log("Uyarı", f"ad bilgisi Gemini'ye iletilemedi: {type(e).__name__}: {e}"[:230])
@@ -662,11 +720,40 @@ async def announce(ssrc):
         CHAT["gate"].set()
 
 
+def check_leave(text):
+    """Yönetici 'sesten çık' derse bot cevabını verip sesli sohbetten ayrılır."""
+    if CHAT.get("leave") or time.time() - CHAT.get("admin_t", 0.0) > 8:
+        return
+    if LEAVE_RE.search(_norm(text)):
+        CHAT["leave"] = time.time()
+        log("Komut", "yönetici sesten çıkmasını istedi")
+        asyncio.ensure_future(_leave_soon())
+
+
+async def _leave_soon():
+    t0 = time.time()
+    try:
+        while CHAT["on"] and time.time() - t0 < 12:  # botun "Tamam efendim" cevabını bitirmesini bekle
+            await asyncio.sleep(0.3)
+            if CHAT.get("tc_t", 0.0) > t0 - 2.0 and not bot_busy():
+                break
+        await asyncio.sleep(0.3)
+        await stop_chat()
+    except Exception as e:
+        log("Hata", f"çıkış: {type(e).__name__}: {e}"[:200])
+
+
 async def g_send(sess):
     """Telegram'dan gelen sesi Gemini'ye yollar. Konuşma bitince sessizlik ekler ki Gemini bitişi algılasın."""
     q = CHAT["inq"]
     quiet_until = 0.0
     while True:
+        if bot_busy():  # bot konuşurken dinleme: birikmiş sesi at
+            while not q.empty():
+                q.get_nowait()
+            quiet_until = 0.0
+            await asyncio.sleep(0.05)
+            continue
         try:
             chunk = await asyncio.wait_for(q.get(), 0.2)
             quiet_until = time.time() + 3.0
@@ -706,16 +793,28 @@ async def g_recv(sess):
             if mt:
                 for p in mt.parts or []:
                     if p.inline_data and p.inline_data.data:
+                        if CHAT.get("drop_audio"):
+                            continue  # yönetici araya girdi: eski cevabın kalanını çalma
                         CHAT["out"] += p.inline_data.data
                         CHAT["stat"]["gin"] += len(p.inline_data.data)
                         CHAT["last_audio"] = time.time()
+                        if not CHAT.get("turn_audio"):
+                            CHAT["turn_audio"] = True
+                            CHAT["ssrc"] = None  # cevap bitince konuşanı yeniden seç
+                            while not CHAT["inq"].empty():
+                                CHAT["inq"].get_nowait()
             it = getattr(sc, "input_transcription", None)
             if it and it.text:
                 heard.append(it.text)
+                check_leave("".join(heard))
             ot = getattr(sc, "output_transcription", None)
             if ot and ot.text:
                 said.append(ot.text)
             if getattr(sc, "turn_complete", False) or getattr(sc, "interrupted", False):
+                CHAT["turn_audio"] = False
+                CHAT["drop_audio"] = False
+                CHAT["tc_t"] = time.time()
+                CHAT["mute_until"] = time.time() + MUTE_TAIL
                 if heard:
                     log("Duyulan", "".join(heard).strip())
                 if said:
@@ -916,6 +1015,7 @@ async def _on_frames(update):
     if not CHAT["on"]:
         return
     now = time.time()
+    busy = bot_busy()
     for fr in getattr(update, "frames", []):
         data = fr.frame[: len(fr.frame) // 2 * 2]
         if not data:
@@ -929,8 +1029,27 @@ async def _on_frames(update):
             if CHAT["ch"] == 1 and looks_stereo(data):
                 CHAT["ch"] = 2
             log("Ses biçimi", f'{CHAT["ch"]} kanal, {REC_RATE} Hz')
-        # Birden çok kişi varsa sesler karışmasın: konuşan ilk kişiye kilitlen
-        if CHAT["ssrc"] is None or now - CHAT["ssrc_t"] > 1.5:
+        # konuşanın kim olduğunu önceden çöz (yönetici önceliği için)
+        ident = CHAT["ids"].get(fr.ssrc)
+        if lvl > VAD_THRESHOLD and fr.ssrc not in CHAT["resolving"] and (
+                ident is None or (not ident[0] and not ident[1] and now - ident[2] > 5)):
+            asyncio.ensure_future(resolve(fr.ssrc))
+        is_admin = bool(ident and ident[1] == ADMIN_ID)
+        if is_admin and lvl > VAD_THRESHOLD:
+            CHAT["admin_t"] = now
+        if busy:
+            if is_admin and lvl > BARGE_THRESHOLD:  # yönetici botun lafını keser
+                CHAT["out"].clear()
+                CHAT["turn_audio"], CHAT["drop_audio"], CHAT["mute_until"] = False, True, 0.0
+                CHAT["ssrc"] = None
+                busy = False
+                log("Komut", "yönetici araya girdi")
+            else:
+                CHAT["ssrc"] = None  # bot konuşuyor: kimseyi dinleme
+                continue
+        # Birden çok kişi varsa sesler karışmasın: konuşan kişiye kilitlen (yönetici her zaman öncelikli)
+        if (CHAT["ssrc"] is None or now - CHAT["ssrc_t"] > SPK_HOLD
+                or (is_admin and lvl > VAD_THRESHOLD and fr.ssrc != CHAT["ssrc"])):
             if lvl > VAD_THRESHOLD and fr.ssrc != CHAT["ssrc"]:
                 CHAT["ssrc"], CHAT["rs"] = fr.ssrc, None
                 CHAT["gate"].clear()  # ad notu gidene kadar bu kişinin sesi bekler
@@ -972,8 +1091,8 @@ async def chat_start(request):
                 persona=(d.get("persona") or DEFAULT_PERSONA)[:3000],
                 log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
-                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, names={}, gcall=None,
-                sess=None, names_ok=True,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, leave=0.0, admin_t=0.0, tc_t=0.0, drop_audio=False,
+                sess=None, names_ok=True, turn_audio=False, mute_until=0.0,
                 raw=bool(EXT_OK and hasattr(PyTgCalls, "send_frame")),
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
     CHAT["gate"] = asyncio.Event()
@@ -1000,6 +1119,10 @@ async def chat_start(request):
 
 @api
 async def chat_stop(request):
+    await stop_chat()
+
+
+async def stop_chat():
     CHAT["on"] = False
     for t in CHAT.get("tasks", []) + [CHAT.get("play_t")]:
         if t and not t.done():
