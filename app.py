@@ -12,12 +12,16 @@ import asyncio
 import audioop
 import base64
 import difflib
+import fcntl
 import hmac
 import io
 import json
 import os
+import random
 import re
 import secrets
+import struct
+import termios
 import time
 import wave
 from importlib.metadata import version as _pkgver
@@ -49,6 +53,10 @@ REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayıs
 VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
 VAD_SIL = float(os.environ.get("VAD_SIL", 0.6))             # bu kadar sessizlikte cevap başlar
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
+BARGE_THRESHOLD = int(os.environ.get("BARGE_THRESHOLD", 1200))  # araya girme: bu seviyeden yüksek ses
+BARGE_MIN = float(os.environ.get("BARGE_MIN", 0.5))            # ... bu kadar süre sürerse bot susar
+FILL_TEXTS = ("Hımm...", "Bir saniye ya.", "Şey... bakayım.", "Ha, evet.", "Dur bi' düşüneyim.")
+FILL_CACHE = {}  # (ses, model) -> [(dosya, süre)]
 MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")  # konuşma algılama eşiği
 DEFAULT_PERSONA = (
     "Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. "
@@ -78,7 +86,9 @@ CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PER
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
         "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {},
         "ch": REC_CH, "chk": False, "hint": "",
-        "last_reply": "", "last_text": "", "last_t": 0.0}
+        "last_reply": "", "last_text": "", "last_t": 0.0,
+        "spk": None, "nostream": False, "fills_on": True, "fill": [], "fill_last": None,
+        "barge": True}
 FIFO = os.path.join(DATA_DIR, "mic.fifo")
 
 
@@ -288,6 +298,15 @@ async def target(request):
     return {"title": chat.title}
 
 
+def pick_keys(raw, key):
+    """Panelde seçilen hesaplar; hiçbiri seçili değilse sadece aktif hesap. Aktif hesap başta."""
+    ks = [k for k in (raw or []) if k in ACC]
+    if not ks:
+        ks = [key]
+    ks.sort(key=lambda k: k != key)
+    return ks
+
+
 def mark_playing(key, oks):
     for k in oks:
         if k not in STATE["all"]:
@@ -338,15 +357,15 @@ async def play(request):
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
     reader = await request.multipart()
-    mode, path, allacc = "video", None, False
+    mode, path, selkeys = "video", None, []
     while True:
         part = await reader.next()
         if part is None:
             break
         if part.name == "mode":
             mode = await part.text()
-        elif part.name == "all":
-            allacc = (await part.text()) == "1"
+        elif part.name == "keys":
+            selkeys = [x for x in (await part.text()).split(",") if x]
         elif part.name == "file" and part.filename:
             path = os.path.join(MEDIA, f"{int(time.time())}_{os.path.basename(part.filename)}")
             with open(path, "wb") as f:
@@ -354,8 +373,7 @@ async def play(request):
                     f.write(chunk)
     if not path:
         raise Exception("Dosya seçilmedi")
-    keys = list(ACC) if allacc else [key]
-    keys.sort(key=lambda k: k != key)  # aktif hesap başta
+    keys = pick_keys(selkeys, key)
     oks, errs = await stream_to(path, mode == "video", keys)
     if not oks:
         if os.path.exists(path):
@@ -385,9 +403,12 @@ async def joinall(request):
         raise Exception("Önce hesap ekle")
     if not DB.get("target"):
         raise Exception("Önce hedef grubu seç")
+    d = await request.json()
+    want = [k for k in (d.get("keys") or []) if k in ACC] or list(ACC)  # seçim yoksa hepsi
     uname = DB.get("target_user")
     ok, errs = 0, []
-    for key, a in list(ACC.items()):
+    for key in want:
+        a = ACC[key]
         if key in STATE["all"]:
             ok += 1
             continue
@@ -410,7 +431,7 @@ async def joinall(request):
     if STATE["all"]:
         ck, _ = current()
         STATE["playing"] = ck if ck in STATE["all"] else STATE["all"][0]
-    return {"joined": ok, "total": len(ACC), "errors": errs}
+    return {"joined": ok, "total": len(want), "errors": errs}
 
 
 @api
@@ -451,8 +472,7 @@ async def tts(request):
         t0 = time.time()
         path, secs, via = await speak(text, voice, model)
         sn = round(time.time() - t0, 1)
-        keys = list(ACC) if d.get("all") else [key]
-        keys.sort(key=lambda k: k != key)
+        keys = pick_keys(d.get("keys"), key)
         oks, errs = await stream_to(path, False, keys)
         if not oks:
             raise Exception(errs[0] if errs else "Oynatılamadı")
@@ -585,12 +605,182 @@ def _norm(t):
 
 
 async def stop_playback():
+    sp = CHAT.get("spk")
+    if sp and not sp.done():
+        sp.cancel()  # akan sesi kes
     key, acc = current()
     try:
         await acc["calls"].pause(DB["target"])
     except Exception:
         pass
     CHAT["until"] = 0.0
+
+
+def _unread(fd):
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+
+
+async def _pump(text, voice, model, started):
+    """ElevenLabs sesini parça parça FIFO'ya yazar; ilk parça gelince konuşma başlar."""
+    key, acc = current()
+    path = os.path.join(MEDIA, f"spk_{int(time.time() * 1000)}.fifo")
+    fd = play_t = None
+    sent, t_first = 0, None
+    try:
+        os.mkfifo(path)
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            fcntl.fcntl(fd, 1031, 1 << 20)  # F_SETPIPE_SZ: büyük tampon
+        except Exception:
+            pass
+        url = (f"https://api.elevenlabs.io/v1/text-to-speech/{voice or ELEVEN_VOICE}"
+               f"/stream?output_format=mp3_44100_128")
+        async with ClientSession() as cs:
+            async with cs.post(url, headers={"xi-api-key": ELEVEN_KEY},
+                               json={"text": text, "model_id": model}) as r:
+                if r.status != 200:
+                    raise Exception(f"ElevenLabs {r.status}: {(await r.text())[:150]}")
+                stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                                     video_flags=MediaStream.Flags.IGNORE)
+                try:
+                    await acc["calls"].resume(DB["target"])
+                except Exception:
+                    pass
+                play_t = asyncio.ensure_future(acc["calls"].play(DB["target"], stream))
+                CHAT["until"] = time.time() + 120  # konuşurken: araya girme/durdurma dinlenir
+                deadline = time.time() + 90
+                async for chunk in r.content.iter_chunked(4096):
+                    if play_t.done() and not play_t.cancelled() and play_t.exception():
+                        raise play_t.exception()
+                    off = 0
+                    while off < len(chunk):
+                        if time.time() > deadline:
+                            raise Exception("ses akışı zaman aşımı")
+                        try:
+                            off += os.write(fd, chunk[off:])
+                        except BlockingIOError:
+                            await asyncio.sleep(0.02)  # tampon dolu: bekle, parça atlama
+                    sent += len(chunk)
+                    if t_first is None:
+                        t_first = time.time()
+                        if not started.done():
+                            started.set_result(True)
+        if not sent:
+            raise Exception("ElevenLabs boş ses döndürdü")
+        CHAT["until"] = t_first + sent / 16000 + 1.0  # mp3 128kbps ~ 16000 bayt/sn
+        end = time.time() + sent / 16000 + 5
+        while time.time() < end and _unread(fd) > 0:  # ffmpeg okuyup bitirene kadar bekle
+            await asyncio.sleep(0.1)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        if not started.done():
+            started.set_exception(e)
+        else:
+            CHAT["log"].append(["Hata", f"ses akışı: {type(e).__name__}: {e}"[:200]])
+            CHAT["until"] = 0.0
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)  # yazıcı kapanır -> ffmpeg dosya sonunu görür
+            except Exception:
+                pass
+        if play_t and not play_t.done():
+            await asyncio.sleep(0.5)
+            if not play_t.done():
+                play_t.cancel()
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+async def speak_stream(text, voice, model):
+    """Akışlı konuşma: ilk ses parçası gelince döner, kalanı arka planda akar."""
+    old = CHAT.get("spk")
+    if old and not old.done():
+        old.cancel()
+    started = asyncio.get_running_loop().create_future()
+    task = asyncio.ensure_future(_pump(text, voice, model, started))
+    CHAT["spk"] = task
+
+    def _done(t):
+        if not started.done():
+            started.set_exception(Exception("ses akışı başlamadı"))
+    task.add_done_callback(_done)
+    await asyncio.wait_for(started, 20)
+
+
+async def play_file_reply(reply, t0, t1, t2):
+    """Yedek yol: sesi tamamen üretip dosya olarak çalar (akış çalışmazsa)."""
+    path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"])
+    t3 = time.time()
+    key, acc = current()
+    stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                         video_flags=MediaStream.Flags.IGNORE)
+    try:
+        await acc["calls"].resume(DB["target"])  # durdurulduysa devam ettir
+    except Exception:
+        pass
+    await acc["calls"].play(DB["target"], stream)
+    t4 = time.time()
+    CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
+                                f"ses üretme {t3-t2:.1f}s • oynatma {t4-t3:.1f}s • {via} (dosya)"])
+    CHAT["until"] = time.time() + secs + 1.0  # konuşurken dinleme
+    old, STATE["file"] = STATE["file"], path
+    if old and old != path and os.path.exists(old):
+        os.remove(old)
+
+
+async def gen_fillers(voice, model):
+    """Dolgu seslerini (hımm, bir saniye...) önceden üretir; aynı ses/model için tekrar kullanılır."""
+    ck = (voice or ELEVEN_VOICE, model)
+    lst = FILL_CACHE.setdefault(ck, [])
+    CHAT["fill"] = lst
+    if lst:
+        return
+    warned = False
+    for t in FILL_TEXTS:
+        try:
+            p, secs = await eleven_speak(t, voice, model)
+            lst.append((p, secs))
+        except Exception as e:
+            if not warned:
+                CHAT["log"].append(["Uyarı", f"dolgu sesi üretilemedi: {str(e)[:100]}"])
+                warned = True
+
+
+async def delayed_filler(fs):
+    await asyncio.sleep(0.7)  # cevap bu sürede hazırsa dolgu hiç çalmaz
+    cands = [f for f in CHAT["fill"] if f[0] != CHAT.get("fill_last")] or list(CHAT["fill"])
+    if not cands:
+        return
+    path, secs = random.choice(cands)
+    fs["started"] = True
+    CHAT["fill_last"] = path
+    key, acc = current()
+    try:
+        await acc["calls"].resume(DB["target"])
+    except Exception:
+        pass
+    stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
+                         video_flags=MediaStream.Flags.IGNORE)
+    await acc["calls"].play(DB["target"], stream)
+    fs["end"] = time.time() + secs
+    CHAT["until"] = fs["end"] + 0.3
+
+
+async def finish_filler(task, fs):
+    if not fs["started"]:
+        task.cancel()  # cevap erken geldi, dolguya gerek yok
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), 5)
+    except Exception:
+        pass
+    wait = fs["end"] - time.time()
+    if wait > 0:
+        await asyncio.sleep(wait)  # dolgu bitsin, cevap üstüne binmesin
 
 
 async def respond(pcm, playing=False):
@@ -621,27 +811,34 @@ async def respond(pcm, playing=False):
             return
         CHAT["last_text"], CHAT["last_t"] = n, time.time()
         CHAT["log"].append(["Duyulan", text])
-        reply = await groq_chat(text)
+        fs = {"started": False, "end": 0.0}
+        filler_t = None
+        if CHAT.get("fills_on") and CHAT.get("fill"):
+            filler_t = asyncio.ensure_future(delayed_filler(fs))
+        try:
+            reply = await groq_chat(text)
+        except BaseException:
+            if filler_t:
+                filler_t.cancel()
+            raise
+        if filler_t:
+            await finish_filler(filler_t, fs)
         t2 = time.time()
         CHAT["last_reply"] = _norm(re.sub(r"\[[a-zA-Z ]+\]", "", reply))
         CHAT["log"].append(["Cevap", reply])
-        path, secs, via = await speak(reply, CHAT["voice"], CHAT["model"])
-        t3 = time.time()
-        key, acc = current()
-        stream = MediaStream(path, audio_parameters=AudioQuality.HIGH,
-                             video_flags=MediaStream.Flags.IGNORE)
         try:
-            await acc["calls"].resume(DB["target"])  # durdurulduysa devam ettir
-        except Exception:
-            pass
-        await acc["calls"].play(DB["target"], stream)
-        t4 = time.time()
-        CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
-                                    f"ses üretme {t3-t2:.1f}s • oynatma {t4-t3:.1f}s • {via}"])
-        CHAT["until"] = time.time() + secs + 1.0  # konuşurken dinleme
-        old, STATE["file"] = STATE["file"], path
-        if old and old != path and os.path.exists(old):
-            os.remove(old)
+            if CHAT.get("nostream"):
+                raise Exception("akış kapalı")
+            await speak_stream(reply, CHAT["voice"], CHAT["model"])
+            t3 = time.time()
+            CHAT["log"].append(["Süre", f"yazıya çevirme {t1-t0:.1f}s • cevap {t2-t1:.1f}s • "
+                                        f"ilk ses {t3-t2:.1f}s • akış"])
+        except Exception as e:
+            if str(e).startswith("ElevenLabs 4"):
+                CHAT["nostream"] = True  # bu model/ses akışı desteklemiyor: dosyaya geç
+            if str(e) != "akış kapalı":
+                CHAT["log"].append(["Uyarı", f"akış olmadı, dosya yöntemi: {str(e)[:100]}"])
+            await play_file_reply(reply, t0, t1, t2)
     except Exception as e:
         CHAT["log"].append(["Hata", f"{type(e).__name__}: {e}"[:200]])
     finally:
@@ -679,6 +876,17 @@ async def _on_frames(update):
                 CHAT["ch"] = 2
             CHAT["log"].append(["Ses biçimi", f'{CHAT["ch"]} kanal, {REC_RATE} Hz'])
         dur = len(data) / (2 * CHAT["ch"] * REC_RATE)
+        if CHAT.get("barge") and time.time() < CHAT["until"]:
+            if audioop.rms(data, 2) > BARGE_THRESHOLD:
+                b["loud"] = b.get("loud", 0.0) + dur
+                if b["loud"] >= BARGE_MIN:  # bot konuşurken kullanıcı net konuşuyor: sus
+                    b["loud"] = 0.0
+                    CHAT["log"].append(["Komut", "araya girildi, bot sustu"])
+                    asyncio.ensure_future(stop_playback())
+            else:
+                b["loud"] = max(0.0, b.get("loud", 0.0) - dur * 0.5)
+        else:
+            b["loud"] = 0.0
         if audioop.rms(data, 2) > VAD_THRESHOLD:
             if not b["pcm"]:
                 b["pcm"] += b["pre"]  # konuşmanın ilk hecesi kesilmesin
@@ -720,7 +928,9 @@ async def chat_start(request):
                 log=[], hist=[], bufs={}, busy=False, until=0.0,
                 stat={"n": 0, "rms": 0, "len": 0}, ch=REC_CH, chk=False,
                 hint=(d.get("hint") or "")[:200],
-                last_reply="", last_text="", last_t=0.0)
+                last_reply="", last_text="", last_t=0.0,
+                spk=None, nostream=False, fill=[], fill_last=None,
+                fills_on=bool(d.get("fills", True)), barge=bool(d.get("barge", True)))
     CHAT["upd"] = {}
     vers = []
     for p in ("py-tgcalls", "ntgcalls", "kurigram"):
@@ -733,11 +943,16 @@ async def chat_start(request):
     await acc["calls"].record(DB["target"], RecordStream(True, AudioQuality.HIGH))
     CHAT["on"] = True
     STATE["playing"] = key
+    if CHAT["fills_on"]:
+        asyncio.ensure_future(gen_fillers(CHAT["voice"], CHAT["model"]))
 
 
 @api
 async def chat_stop(request):
     CHAT["on"] = False
+    sp = CHAT.get("spk")
+    if sp and not sp.done():
+        sp.cancel()
     key = STATE["playing"]
     if key in ACC:
         try:
@@ -893,11 +1108,17 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
 <main>
 
 <section class="tab act" id="t-play">
+ <div class="card"><h2>👥 Hesap seçimi</h2>
+  <div class="hint" id="selcnt"></div>
+  <div id="selbox"></div>
+  <div class="row"><button class="g" onclick="selAll()">Hepsi</button><button class="g" onclick="selNone()">Temizle</button></div>
+  <div class="row"><input id="selNum" type="number" min="1" value="1" inputmode="numeric"><button class="g" onclick="selFirst()">İlk N hesabı seç</button></div>
+  <div class="hint">Oynat, Metni oku ve "Tüm hesapları sesli sohbete sok" bu seçimi kullanır. Seçim yoksa oynat/oku sadece aktif hesapta, "sok" ise hepsinde çalışır.</div>
+ </div>
  <div class="card"><h2>🎬 Oynat</h2>
   <div class="seg"><button id="m-video" class="sel" onclick="setMode('video')">🎞 Video</button><button id="m-audio" onclick="setMode('audio')">🎵 Sadece ses</button></div>
   <label class="drop"><input type="file" id="file" accept="video/*,audio/*" onchange="fileSel()">📁 Dosya seç<b id="fname"></b></label>
   <div class="bar" id="bar"><i id="pbar"></i></div><div class="hint" id="pt"></div>
-  <label class="f" style="display:flex;gap:8px;align-items:center;color:var(--tx)"><input type="checkbox" id="allp" style="width:auto;margin:0">👥 Tüm hesaplarda oynat</label>
   <div class="hint">Birden fazla hesapta donmasın diye video 480p, ses orta kalitede gider. Hesap sayısı arttıkça sunucu yorulur.</div>
   <button onclick="play()">▶️ Sesli sohbette oynat</button>
  </div>
@@ -905,7 +1126,6 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
   <textarea id="ttsText" rows="4" maxlength="1500" placeholder="Sesli sohbette okunacak metni yaz..."></textarea>
   <label class="f">Model</label><select id="model"><option value="eleven_v3">Duygu etiketli (v3): [sad], [whispers]...</option><option value="eleven_multilingual_v2">Standart (etiket yok)</option><option value="eleven_flash_v2_5">Hızlı (en az gecikme, etiket yok)</option></select>
   <label class="f">ElevenLabs sesi</label><select id="voice"><option value="">Varsayılan ses</option></select>
-  <label class="f" style="display:flex;gap:8px;align-items:center;color:var(--tx)"><input type="checkbox" id="allt" style="width:auto;margin:0">👥 Tüm hesaplarda oku</label>
   <button onclick="speak()">🗣 Oku</button>
   <div class="hint">v3 modelinde İngilizce etiketler çalışır: [sad], [whispers], [laughs], [excited], [sighs]. Örn: [sad] Bugün çok yorgunum.</div>
  </div>
@@ -915,6 +1135,9 @@ nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;
   <textarea id="persona" rows="4" maxlength="800">Sen Telegram sesli sohbetinde konuşan neşeli, samimi bir arkadaşsın. Türkçe konuş, en fazla 1 kısa cümle kur (en çok 15 kelime). Cevabında uygun yerlerde [laughs], [excited], [sighs], [whispers] gibi İngilizce duygu etiketleri kullan.</textarea>
   <label class="f">Sık geçen isim / kelimeler (daha doğru anlaması için)</label>
   <input id="hint" placeholder="Örn: Aylin, Zeynep, Telegram">
+  <label class="f" style="display:flex;gap:10px;align-items:center;color:var(--tx)"><input type="checkbox" id="fills" checked style="width:auto;margin:0">Dolgu sesleri (hımm, bir saniye ya...)</label>
+  <label class="f" style="display:flex;gap:10px;align-items:center;color:var(--tx)"><input type="checkbox" id="barge" checked style="width:auto;margin:0">Araya girme (ben konuşunca bot sussun)</label>
+  <div class="hint">Araya girme için kulaklık kullan. Hoparlörde botun kendi sesi mikrofona karışıp onu susturabilir; öyle olursa kapat.</div>
   <button id="chatbtn" onclick="chatToggle()">🤖 Sohbeti başlat</button>
   <div id="chatlog" class="hint"></div>
  </div>
@@ -984,7 +1207,7 @@ function render(){
  <span class="chip">👤 <b>${esc(act?nm(act):'hesap yok')}</b></span>
  <span class="chip ${S.playing?'on':''}">${S.playing?'🟢 Sesli sohbette'+(S.joined>1?' ('+S.joined+')':''):'⚪ Boşta'}</span>`;
  $('curT').textContent=S.target||'seçilmedi';
- renderAccs();renderChat()}
+ renderAccs();renderChat();renderSel()}
 
 function renderAccs(){
  const el=$('accs');
@@ -1010,6 +1233,18 @@ function renderAccs(){
   ${a.key===S.selected?'<span class="badge">Aktif</span>':'<span class="s" style="margin-left:auto">›</span>'}</div>`).join('')
   +`<button class="g" onclick="tab('add')">➕ Yeni hesap ekle</button>`}
 
+let SEL=new Set();try{SEL=new Set(JSON.parse(localStorage.getItem('sel')||'[]'))}catch(e){}
+function saveSel(){try{localStorage.setItem('sel',JSON.stringify([...SEL]))}catch(e){}}
+function selKeys(){return S.accounts.map(a=>a.key).filter(k=>SEL.has(k))}
+function toggleSel(k){SEL.has(k)?SEL.delete(k):SEL.add(k);saveSel();renderSel()}
+function selAll(){S.accounts.forEach(a=>SEL.add(a.key));saveSel();renderSel()}
+function selNone(){SEL.clear();saveSel();renderSel()}
+function selFirst(){const n=Math.max(1,parseInt($('selNum').value)||1);SEL.clear();
+ S.accounts.map(a=>a.key).sort((a,b)=>(b===S.selected)-(a===S.selected)).slice(0,n).forEach(k=>SEL.add(k));saveSel();renderSel()}
+function renderSel(){
+ const n=selKeys().length;
+ $('selcnt').textContent=S.accounts.length?(n?n+'/'+S.accounts.length+' hesap seçili':'Seçim yok: oynat/oku sadece aktif hesapta çalışır'):'Henüz hesap yok';
+ $('selbox').innerHTML=S.accounts.map(a=>`<label class="f" style="display:flex;gap:10px;align-items:center;color:var(--tx);font-size:14px;margin:6px 0"><input type="checkbox" style="width:auto;margin:0" ${SEL.has(a.key)?'checked':''} onchange="toggleSel('${a.key}')">${esc(nm(a))}${a.key===S.selected?' <span class="badge">Aktif</span>':''}</label>`).join('')}
 async function load(){const d=await call('/api/state');if(d){S=d;render()}}
 
 async function sv(k){if(await call('/api/account/'+k+'/profile',{first:$('ef').value,last:$('el').value,bio:$('eb').value})){toast('Kaydedildi');load()}}
@@ -1029,21 +1264,21 @@ function setMode(m){mode=m;$('m-video').className=m==='video'?'sel':'';$('m-audi
 function fileSel(){const f=$('file').files[0];$('fname').textContent=f?f.name+' ('+(f.size/1048576).toFixed(1)+' MB)':''}
 function play(){
  const f=$('file').files[0];if(!f)return toast('Önce dosya seç',false);
- const fd=new FormData();fd.append('mode',mode);fd.append('all',$('allp').checked?'1':'0');fd.append('file',f);
+ const fd=new FormData();fd.append('mode',mode);fd.append('keys',selKeys().join(','));fd.append('file',f);
  const x=new XMLHttpRequest();x.open('POST','/api/play');$('bar').style.display='block';
  x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('pbar').style.width=p+'%';$('pt').textContent=p<100?'Yükleniyor %'+p:'Sesli sohbete bağlanılıyor...'}};
  x.onload=()=>{$('bar').style.display='none';$('pt').textContent='';let d={};try{d=JSON.parse(x.responseText)}catch(e){}
   if(x.status>=400||d.error)toast(d.error||'Hata oluştu',false);else{const bad=d.errors&&d.errors.length;toast('▶️ Oynatılıyor'+(d.total>1?' ('+d.ok+'/'+d.total+' hesap)':'')+(bad?' • '+d.errors[0]:''),!bad);load()}};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
-async function joinall(){const d=await call('/api/joinall',{});if(d){if(d.errors.length)toast('Giren: '+d.joined+'/'+d.total+' • '+d.errors[0],false);else toast('👥 '+d.joined+' hesap sesli sohbette');load()}}
+async function joinall(){const d=await call('/api/joinall',{keys:selKeys()});if(d){if(d.errors.length)toast('Giren: '+d.joined+'/'+d.total+' • '+d.errors[0],false);else toast('👥 '+d.joined+' hesap sesli sohbette');load()}}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 function renderChat(){const on=S.chat&&S.chat.on;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
  const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
- const d=await call('/api/chat/start',{persona:$('persona').value,hint:$('hint').value,voice:$('voice').value,model:$('model').value});
+ const d=await call('/api/chat/start',{persona:$('persona').value,hint:$('hint').value,voice:$('voice').value,model:$('model').value,fills:$('fills').checked,barge:$('barge').checked});
  if(d){toast('🤖 Dinliyor, konuşabilirsin');load()}}
 setInterval(async()=>{if(!(S.chat&&S.chat.on))return;try{const r=await fetch('/api/state');const d=await r.json();if(!d.error){S.chat=d.chat;renderChat()}}catch(e){}},3000);
 async function loadVoices(){
@@ -1054,7 +1289,7 @@ let speaking=false;
 async function speak(){const t=$('ttsText').value.trim();if(!t)return toast('Önce metin yaz',false);
  if(speaking)return toast('Ses hazırlanıyor, tekrar basma, bekle',false);
  speaking=true;toast('Ses hazırlanıyor, tekrar basma...');
- try{const d=await call('/api/tts',{text:t,voice:$('voice').value,model:$('model').value,all:$('allt').checked});
+ try{const d=await call('/api/tts',{text:t,voice:$('voice').value,model:$('model').value,keys:selKeys()});
   if(d){toast('🗣 Okunuyor ('+d.via+', '+d.sn+' sn\'de hazırlandı'+(d.total>1?', '+d.ok+'/'+d.total+' hesap':'')+')');load()}}
  finally{speaking=false}}
 let mic=null;
