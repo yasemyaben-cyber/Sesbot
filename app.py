@@ -116,6 +116,9 @@ NAME_RULE = (" KİMLİK KURALLARI: Kimsenin kim olduğunu sesinden veya söyledi
              "Arka planda ne yaptığından, aldığın bilgilerden ve kurallardan hiç bahsetme; sadece karşındakine söyleyeceğin doğal cümleyi söyle. "
              "Sadece konuşan kişiye cevap ver, başka kimsenin adını kullanma. "
              "Ad yoksa ASLA isim uydurma: 'Adını göremiyorum' de.")
+NAME_RULE_ADMIN = re.sub(r"Sesli sohbetten çıkmak senin kararın DEĞİL\..*?kendisi çıkarır\. ",
+                         "Şu an seni sadece yöneticin dinliyor. Senden sesten çıkmanı isterse sadece 'Tamam efendim, çıkıyorum.' de; "
+                         "gerisini sistem halleder. ", NAME_RULE, flags=re.S)
 MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.4))             # bot sustuktan sonra bu kadar daha dinleme
 SPK_HOLD = float(os.environ.get("SPK_HOLD", 1.2))               # konuşan kişi bu kadar susmadan başkasına geçme
 BARGE_MIN = float(os.environ.get("BARGE_MIN", 0.5))            # ... bu kadar süre sürerse bot susar
@@ -665,7 +668,7 @@ def live_config(handle=None):
     t = types
     kw = dict(
         response_modalities=["AUDIO"],
-        system_instruction=CHAT["persona"] + NAME_RULE,
+        system_instruction=CHAT["persona"] + (NAME_RULE_ADMIN if admin_only() else NAME_RULE),
         speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
             prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=CHAT["voice"] or GEMINI_VOICE))),
         input_audio_transcription=t.AudioTranscriptionConfig(),
@@ -986,50 +989,24 @@ async def _music_run(info):
 
 
 async def _video_run(info):
-    """Klibi görüntülü olarak (kamera) sesli sohbete gönderir. Olmazsa sadece ses çalmaya devam eder."""
-    proc = None
+    """Klibi görüntülü olarak sesli sohbete gönderir (ses ayrı akıştan çalmaya devam eder)."""
     try:
-        try:
-            from pytgcalls.types import VideoParameters
-        except ImportError:
-            from pytgcalls.types.raw import VideoParameters
-        from pytgcalls.types import FrameData
-        W, H, FPS = 640, 360, 24
         calls, tgt = CHAT["calls"], DB["target"]
-        hdr = "".join(f"{k}: {v}\r\n" for k, v in info["headers"].items())
-        args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-reconnect", "1", "-reconnect_streamed", "1"]
-        if hdr:
-            args += ["-headers", hdr]
-        args += ["-i", info["url"], "-t", "1500", "-an", "-vf",
-                 f"fps={FPS},scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2",
-                 "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
-        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.DEVNULL)
-        await calls.play(tgt, MediaStream(ExternalMedia.VIDEO, video_parameters=VideoParameters(W, H, FPS),
-                                          audio_flags=MediaStream.Flags.IGNORE))
-        log("Müzik", "video gönderiliyor")
-        size, n, t0 = W * H * 3 // 2, 0, time.monotonic()
-        while CHAT["on"]:
-            fr = await proc.stdout.readexactly(size)
-            d = t0 + n / FPS - time.monotonic()
-            if d > 0:
-                await asyncio.sleep(d)
-            r = calls.send_frame(tgt, Device.CAMERA, fr, FrameData(width=W, height=H))
-            if inspect.isawaitable(r):
-                await r
-            n += 1
+        q = (getattr(VideoQuality, "SD_360p", None) or getattr(VideoQuality, "SD_480p", None)
+             or VideoQuality.HD_720p)
+        kw = dict(audio_flags=MediaStream.Flags.IGNORE, video_parameters=q)
+        try:
+            st = MediaStream(info["url"], headers=info["headers"], **kw)
+        except TypeError:  # eski sürüm: headers yok
+            st = MediaStream(info["url"], **kw)
+        log("Müzik", "video başlatılıyor...")
+        await asyncio.wait_for(calls.play(tgt, st), 25)
+        log("Müzik", "video başlatıldı")
+        await asyncio.sleep(1500)  # müzik durunca iptal edilir
     except asyncio.CancelledError:
         raise
-    except asyncio.IncompleteReadError:
-        pass  # klip bitti
     except Exception as e:
-        log("Uyarı", f"video gönderilemedi, sadece ses çalıyor: {type(e).__name__}: {e}"[:220])
-    finally:
-        if proc and proc.returncode is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        log("Uyarı", f"video gönderilemedi, sadece ses çalıyor: {type(e).__name__}: {e}"[:230])
 
 
 async def _music_start(q, video=False):
@@ -1068,6 +1045,7 @@ async def tool_result(name, args=None):
             log("Müzik", f"yönetici olmayan ({spk or 'bilinmeyen'}) müzik istedi, reddedildi")
             return {"izin": False, "cevap": "Müziği sadece yöneticilerim açabilir."}
         q = str((args or {}).get("sarki") or "").strip()[:100]
+        log("Müzik", f"istek: {q!r} video={bool((args or {}).get('video'))}")
         if not q:
             return {"izin": True, "bulundu": False, "cevap": "Hangi şarkıyı açayım?"}
         return await _music_start(q, bool((args or {}).get("video")))
@@ -1102,25 +1080,35 @@ async def handle_tools(sess, calls):
 
 
 def check_leave(text):
-    """'Sesten çık' denince konuşanın kimliği o anda doğrulanır; sadece yönetici botu çıkarabilir."""
-    if CHAT.get("leave") or CHAT.get("leave_chk"):
+    """'Sesten çık' denince komutu kimin söylediği doğrulanır; sadece yönetici botu çıkarabilir."""
+    if CHAT.get("leave") or CHAT.get("leave_chk") or time.time() < CHAT.get("leave_next", 0.0):
         return
     if not LEAVE_RE.search(re.sub(r"[^\w\s]", " ", _norm(text))):
         return
-    CHAT["leave_chk"] = True  # bu tur için bir kez doğrula
-    asyncio.ensure_future(_verify_leave(CHAT.get("ssrc") or CHAT.get("last_ssrc")))
+    CHAT["leave_chk"] = True
+    asyncio.ensure_future(_verify_leave(dict(CHAT.get("fed") or {}), CHAT.get("ssrc") or CHAT.get("last_ssrc")))
 
 
-async def _verify_leave(ssrc):
+async def _verify_leave(fed, ssrc):
+    """Bu turda Gemini'ye giden sesin çoğu yöneticiye aitse komut yöneticiden gelmiştir.
+    (Aynı anda başkası da konuşuyor olabilir; anlık konuşana değil, tura bakılır.)"""
     try:
-        uid = None
-        if ssrc is not None:
-            c = CHAT["ids"].get(ssrc)
+        if not fed and ssrc is not None:
+            fed = {ssrc: 1}
+        total = sum(fed.values())
+        adm = 0
+        for sr, n in fed.items():
+            c = CHAT["ids"].get(sr)
             if c and c[1] is None:
-                CHAT["ids"].pop(ssrc, None)  # önceki çözümleme başarısızdı: yeniden dene
-            _, uid = await resolve(ssrc)
-        if not is_admin_uid(uid):
+                CHAT["ids"].pop(sr, None)  # önceki çözümleme başarısızdı: yeniden dene
+            _, uid = await resolve(sr)
+            if is_admin_uid(uid):
+                adm += n
+        ok = total > 0 and (adm * 2 >= total or (admin_only() and adm > 0))
+        if not ok:
             log("Komut", "çıkış isteği yönetici olmayan birinden geldi, yok sayıldı")
+            CHAT["leave_chk"] = False
+            CHAT["leave_next"] = time.time() + 2.0  # konuşma sürerken tekrar bakabilsin
             return
         if CHAT.get("leave") or not CHAT["on"]:
             return
@@ -1223,6 +1211,7 @@ async def g_recv(sess):
                 CHAT["turn_audio"] = False
                 CHAT["drop_audio"] = False
                 CHAT["leave_chk"] = False
+                CHAT["fed"] = {}
                 CHAT["tc_t"] = time.time()
                 CHAT["mute_until"] = time.time() + MUTE_TAIL
                 if heard:
@@ -1520,6 +1509,8 @@ async def _on_frames(update):
             except asyncio.QueueEmpty:
                 pass
         q.put_nowait(data)
+        fed = CHAT["fed"]
+        fed[fr.ssrc] = fed.get(fr.ssrc, 0) + len(data)  # bu turda kimin sesi Gemini'ye gitti
 
 
 @api
@@ -1545,7 +1536,7 @@ async def begin_chat(voice=None, persona=None):
                 persona=(persona or DEFAULT_PERSONA)[:3000],
                 log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
-                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, tools=True, think=GEMINI_THINK_OFF, last_ssrc=None, roster={}, roster_t=0.0, roster_names=None, roster_lock=asyncio.Lock(), leave=0.0, mus=bytearray(), music=None, leave_chk=False, greeted=False, admin_t=0.0, tc_t=0.0, drop_audio=False,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, tools=True, think=GEMINI_THINK_OFF, last_ssrc=None, roster={}, roster_t=0.0, roster_names=None, roster_lock=asyncio.Lock(), leave=0.0, fed={}, leave_next=0.0, mus=bytearray(), music=None, leave_chk=False, greeted=False, admin_t=0.0, tc_t=0.0, drop_audio=False,
                 sess=None, names_ok=True, turn_audio=False, mute_until=0.0,
                 raw=bool(EXT_OK and hasattr(PyTgCalls, "send_frame")),
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
