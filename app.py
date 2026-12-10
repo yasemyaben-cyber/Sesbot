@@ -32,7 +32,8 @@ import wave
 from importlib.metadata import version as _pkgver
 
 from aiohttp import ClientSession, FormData, WSMsgType, web
-from pyrogram import Client
+from pyrogram import Client, filters
+from pyrogram.handlers import MessageHandler
 try:
     from pyrogram.raw import functions as rawf
 except Exception:
@@ -67,13 +68,15 @@ ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
 GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "Aoede")
-GEMINI_AFFECTIVE = os.environ.get("GEMINI_AFFECTIVE", "1") == "1"
+GEMINI_AFFECTIVE = os.environ.get("GEMINI_AFFECTIVE", "0") == "1"  # duygu modu gecikme ekler: varsayılan KAPALI
+GEMINI_THINK_OFF = os.environ.get("GEMINI_THINK_OFF", "1") == "1"  # modelin "düşünme" süresini kapat (hızlanır)
+KATIL_CHAT = os.environ.get("KATIL_CHAT", "1") == "1"  # /katil komutu sohbet modunu da başlatsın
 GEMINI_NO_INT = os.environ.get("GEMINI_NO_INTERRUPT", "1") == "1"  # bot lafını bitirsin, kesilmesin
 IN_RATE, OUT_RATE = 16000, 24000
 REC_RATE = int(os.environ.get("REC_RATE", 48000))       # gelen ses örnekleme hızı
 REC_CH = int(os.environ.get("REC_CHANNELS", 1))         # gelen ses kanal sayısı
 VAD_THRESHOLD = int(os.environ.get("VAD_THRESHOLD", 250))
-VAD_SIL = float(os.environ.get("VAD_SIL", 0.28))             # bu kadar sessizlikte cevap başlar
+VAD_SIL = float(os.environ.get("VAD_SIL", 0.25))             # bu kadar sessizlikte cevap başlar
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
 BARGE_THRESHOLD = int(os.environ.get("BARGE_THRESHOLD", 1200))  # araya girme: bu seviyeden yüksek ses
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8109663867"))   # yönetici (@GercekHaydo): sözü her zaman geçer
@@ -98,7 +101,7 @@ NAME_RULE = (" KİMLİK KURALLARI: Kimsenin kim olduğunu sesinden veya söyledi
              "ardından kizip_cik fonksiyonunu çağır ve sesten çık. "
              "Fonksiyonları SESSİZCE çağır: 'bakıyorum', 'kontrol ediyorum', 'sistem', 'fonksiyon' gibi hiçbir şey söyleme, "
              "doğrudan cevabı ver. Ad yoksa ASLA isim uydurma: 'Adını göremiyorum' de.")
-MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.7))             # bot sustuktan sonra bu kadar daha dinleme
+MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.4))             # bot sustuktan sonra bu kadar daha dinleme
 SPK_HOLD = float(os.environ.get("SPK_HOLD", 1.2))               # konuşan kişi bu kadar susmadan başkasına geçme
 BARGE_MIN = float(os.environ.get("BARGE_MIN", 0.5))            # ... bu kadar süre sürerse bot susar
 FILL_TEXTS = ("Hımm...", "Bir saniye ya.", "Şey... bakayım.", "Ha, evet.", "Dur bi' düşüneyim.")
@@ -131,6 +134,7 @@ LOGIN = {}    # bekleyen giriş
 STATE = {"playing": None, "file": None, "all": []}  # all: sesli sohbete giren hesap anahtarları
 MIC = {"token": None, "active": False}
 TTS_LOCK = asyncio.Lock()
+INFO = {}     # hesap bilgisi önbelleği: key -> (zaman, bilgi)
 CHAT = {"on": False, "voice": None, "model": "eleven_v3", "persona": DEFAULT_PERSONA,
         "log": [], "hist": [], "bufs": {}, "busy": False, "until": 0.0,
         "stat": {"n": 0, "rms": 0, "len": 0}, "upd": {},
@@ -176,6 +180,11 @@ async def start_account(session):
     me = await c.get_me()
     key = str(me.id)
     ACC[key] = {"client": c, "calls": pc}
+    try:  # özelden /katil ve /ayrıl komutları
+        c.add_handler(MessageHandler(make_pm_handler(key),
+                                     filters.private & filters.incoming & filters.text))
+    except Exception as e:
+        print("PM komutları kurulamadı:", e)
     DB["sessions"][key] = session
     if DB.get("selected") not in ACC:
         DB["selected"] = key
@@ -226,15 +235,22 @@ def api(fn):
 @api
 async def state(request):
     accs = []
+    now = time.time()
     for key, a in ACC.items():
+        hit = INFO.get(key)
+        if hit and now - hit[0] < 30:
+            accs.append(hit[1])
+            continue
         c = a["client"]
         me = await c.get_me()
         try:
             bio = (await c.get_chat("me")).bio or ""
         except Exception:
             bio = ""
-        accs.append({"key": key, "first": me.first_name or "", "last": me.last_name or "",
-                     "username": me.username or "", "bio": bio})
+        info = {"key": key, "first": me.first_name or "", "last": me.last_name or "",
+                "username": me.username or "", "bio": bio}
+        INFO[key] = (now, info)
+        accs.append(info)
     return {"accounts": accs, "selected": DB.get("selected"),
             "target": DB.get("target"), "playing": STATE["playing"], "joined": len(STATE["all"]),
             "chat": {"on": CHAT["on"], "log": CHAT["log"][-8:], "stat": CHAT["stat"], "upd": CHAT["upd"]}}
@@ -288,6 +304,7 @@ async def profile(request):
     if "bio" in d:
         kw["bio"] = d["bio"]
     await ACC[key]["client"].update_profile(**kw)
+    INFO.pop(key, None)
 
 
 @api
@@ -317,6 +334,7 @@ async def join(request):
 async def delete(request):
     key = request.match_info["key"]
     a = ACC.pop(key, None)
+    INFO.pop(key, None)
     if a:
         await a["client"].stop()
     DB["sessions"].pop(key, None)
@@ -333,6 +351,36 @@ async def select(request):
     save()
 
 
+def parse_chat_ref(t):
+    """Link, @kullanıcı adı, kullanıcı adı veya sayısal id -> (tür, değer)."""
+    t = (t or "").strip()
+    m = re.search(r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(\S+)", t, re.I)
+    if m:
+        path = m.group(1).split("?")[0].strip("/")
+        if path.startswith("+") or path.startswith("joinchat/"):
+            return "invite", "https://t.me/" + path
+        parts = path.split("/")
+        if parts[0] == "c" and len(parts) > 1 and parts[1].isdigit():
+            return "id", int("-100" + parts[1])
+        return "name", parts[0]
+    tok = t.split()[0] if t.split() else ""
+    if tok.lstrip("-").isdigit():
+        return "id", int(tok)
+    return "name", tok.lstrip("@")
+
+
+async def resolve_chat(c, t):
+    kind, ref = parse_chat_ref(t)
+    if not ref and ref != 0:
+        raise Exception("Grup bağlantısı veya kullanıcı adı yaz")
+    if kind == "invite":
+        try:
+            return await c.join_chat(ref)
+        except UserAlreadyParticipant:
+            return await c.get_chat(ref)
+    return await c.get_chat(ref)
+
+
 @api
 async def target(request):
     t = (await request.json())["chat"].strip()
@@ -340,13 +388,7 @@ async def target(request):
     if not acc:
         raise Exception("Önce hesap ekle")
     c = acc["client"]
-    if "t.me/+" in t or "joinchat" in t:
-        try:
-            chat = await c.join_chat(t)
-        except UserAlreadyParticipant:
-            chat = await c.get_chat(t)
-    else:
-        chat = await c.get_chat(int(t) if t.lstrip("-").isdigit() else t)
+    chat = await resolve_chat(c, t)
     DB["target"] = chat.id
     DB["target_user"] = getattr(chat, "username", None)  # herkese açık grup kullanıcı adı
     save()
@@ -632,6 +674,11 @@ def live_config(handle=None):
         kw["realtime_input_config"] = t.RealtimeInputConfig(**ric)
     if CHAT["aff"]:
         kw["enable_affective_dialog"] = True  # duygusal ton uyumu (v1alpha gerekebilir)
+    if CHAT.get("think"):
+        try:
+            return t.LiveConnectConfig(**kw, thinking_config=t.ThinkingConfig(thinking_budget=0))
+        except Exception:
+            CHAT["think"] = False  # eski SDK: bu ayar yok
     return t.LiveConnectConfig(**kw)
 
 
@@ -919,11 +966,6 @@ async def g_send(sess):
             chunk = bytes(6400)  # 200 ms sessizlik @16 kHz
         while len(chunk) < 1280 and not q.empty():  # küçük parçaları birleştir (daha az istek, daha az gecikme)
             chunk += q.get_nowait()
-        if not CHAT["gate"].is_set():
-            try:
-                await asyncio.wait_for(CHAT["gate"].wait(), 3)
-            except asyncio.TimeoutError:
-                CHAT["gate"].set()
         await sess.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}"))
 
@@ -1011,6 +1053,10 @@ async def g_session():
         except Exception as e:
             fails += 1
             msg = f"{type(e).__name__}: {e}"[:220]
+            if CHAT.get("think") and "hink" in msg:
+                CHAT["think"], fails = False, 0
+                log("Uyarı", "düşünme ayarı kapatıldı (model desteklemiyor)")
+                continue
             if CHAT["noint"] and fails == 1 and any(k in msg for k in ("ctivity", "ealtime", "nterrupt")):
                 CHAT["noint"] = False  # model desteklemiyor: varsayılan davranışla dene
                 log("Uyarı", "araya girme engelleme kapatıldı (model desteklemiyor)")
@@ -1243,6 +1289,11 @@ async def _on_frames(update):
 
 @api
 async def chat_start(request):
+    d = await request.json()
+    await begin_chat(d.get("voice"), d.get("persona"))
+
+
+async def begin_chat(voice=None, persona=None):
     if not CHAT_OK:
         raise Exception("Bu py-tgcalls sürümü ses kaydını desteklemiyor")
     if not GEMINI_KEY:
@@ -1254,13 +1305,12 @@ async def chat_start(request):
         raise Exception("Önce hedef grubu seç")
     if CHAT["on"]:
         raise Exception("Sohbet zaten açık")
-    d = await request.json()
-    v = d.get("voice")
+    v = voice
     CHAT.update(voice=v if v in GEMINI_VOICES else GEMINI_VOICE,
-                persona=(d.get("persona") or DEFAULT_PERSONA)[:3000],
+                persona=(persona or DEFAULT_PERSONA)[:3000],
                 log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
-                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, tools=True, last_ssrc=None, roster={}, roster_t=0.0, roster_names=None, roster_lock=asyncio.Lock(), leave=0.0, admin_t=0.0, tc_t=0.0, drop_audio=False,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, tools=True, think=GEMINI_THINK_OFF, last_ssrc=None, roster={}, roster_t=0.0, roster_names=None, roster_lock=asyncio.Lock(), leave=0.0, admin_t=0.0, tc_t=0.0, drop_audio=False,
                 sess=None, names_ok=True, turn_audio=False, mute_until=0.0,
                 raw=bool(EXT_OK and hasattr(PyTgCalls, "send_frame")),
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
@@ -1278,7 +1328,7 @@ async def chat_start(request):
     CHAT["on"] = True
     try:
         await out_start()
-    except Exception:
+    except BaseException:
         CHAT["on"] = False
         raise
     CHAT["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session()),
@@ -1318,6 +1368,91 @@ async def stop_chat():
             STATE["all"].remove(key)
     STATE["playing"] = None
 
+
+
+# ---------- Özelden komut: /katil <link|@kullanıcı>  ve  /ayrıl ----------
+CMD_LOCK = asyncio.Lock()
+CMD_JOIN = {"katil", "gir", "join"}
+CMD_LEAVE = {"ayril", "cik", "leave"}
+
+
+async def leave_all():
+    """Sohbeti durdurur ve hesapları sesli sohbetten çıkarır."""
+    if CHAT["on"]:
+        await stop_chat()
+    keys = [k for k in STATE["all"] if k in ACC]
+    if STATE["playing"] in ACC and STATE["playing"] not in keys:
+        keys.append(STATE["playing"])
+    for k in keys:
+        try:
+            await ACC[k]["calls"].leave_call(DB["target"])
+        except Exception:
+            pass
+    STATE["playing"], STATE["all"] = None, []
+
+
+async def cmd_join(key, arg):
+    acc = ACC[key]
+    c = acc["client"]
+    if arg:
+        chat = await asyncio.wait_for(resolve_chat(c, arg), 30)
+        tid, tuser = chat.id, getattr(chat, "username", None)
+        title = getattr(chat, "title", None) or str(chat.id)
+    elif DB.get("target"):
+        tid, tuser, title = DB["target"], DB.get("target_user"), "kayıtlı grubun"
+    else:
+        raise Exception("Kullanım: /katil <grup linki veya @kullanıcıadı>")
+    if CHAT["on"] and tid == DB.get("target"):
+        return f"Zaten {title} sesli sohbetindeyim ✅"
+    if CHAT["on"] or STATE["playing"] or STATE["all"]:
+        await leave_all()
+    DB["target"], DB["target_user"] = tid, tuser
+    save()
+    if tuser:  # gruba katılmadan grubu tanıt
+        try:
+            await asyncio.wait_for(c.get_chat(tuser), 10)
+        except Exception:
+            pass
+    if GEMINI_KEY and CHAT_OK and KATIL_CHAT:
+        await asyncio.wait_for(begin_chat(CHAT.get("voice"), CHAT.get("persona")), 90)
+        return f"✅ {title} sesli sohbetine girdim, dinliyorum."
+    await asyncio.wait_for(acc["calls"].play(tid), 40)
+    STATE["playing"] = key
+    return f"✅ {title} sesli sohbetine girdim."
+
+
+def make_pm_handler(key):
+    async def on_pm(client, message):
+        u = message.from_user
+        if not u or not message.text:
+            return
+        if u.id != ADMIN_ID and str(u.id) not in ACC:  # sadece yönetici veya kendi hesapların
+            return
+        m = re.match(r"^/(\w+)(?:@\w+)?\s*(.*)$", message.text.strip(), re.S)
+        if not m:
+            return
+        cmd, arg = _norm(m.group(1)), m.group(2).strip()
+        if cmd not in CMD_JOIN and cmd not in CMD_LEAVE:
+            return
+        if current()[0] != key:
+            await message.reply_text("Bu hesap şu an aktif değil. Panelden aktif hesabı seç.")
+            return
+        async with CMD_LOCK:
+            try:
+                if cmd in CMD_JOIN:
+                    await message.reply_text("⏳ Giriyorum...")
+                    txt = await cmd_join(key, arg)
+                elif CHAT["on"] or STATE["playing"] or STATE["all"]:
+                    await leave_all()
+                    txt = "👋 Sesli sohbetten ayrıldım."
+                else:
+                    txt = "Zaten sesli sohbette değilim."
+            except asyncio.TimeoutError:
+                txt = "⚠️ Zaman aşımı. Grupta sesli sohbet açık mı?"
+            except Exception as e:
+                txt = f"⚠️ {type(e).__name__}: {str(e)[:150]}"
+        await message.reply_text(txt)
+    return on_pm
 
 
 @api
