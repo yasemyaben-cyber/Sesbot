@@ -1018,9 +1018,8 @@ async def _music_start(q, video=False):
         return {"izin": True, "bulundu": False, "cevap": "Bu şarkıyı bulamadım."}
     log("Müzik", f"çalınıyor: {info['title']}"[:150])
     CHAT["music"] = {"title": info["title"], "task": asyncio.ensure_future(_music_run(info))}
-    if video:
-        CHAT["music"]["vtask"] = asyncio.ensure_future(_video_run(info))
-    return {"izin": True, "bulundu": True, "cevap": "Tamam, videolu açıyorum." if video else "Tamam, hemen açıyorum."}
+    # video akışı botun ses çıkışının yerini alıp sesi kestiği için kapalı: sadece ses çalınır
+    return {"izin": True, "bulundu": True, "cevap": "Tamam, hemen açıyorum."}
 
 
 async def tool_result(name, args=None):
@@ -1383,7 +1382,7 @@ async def g_play():
     """Gemini'nin 24 kHz sesini gerçek zamanlı Telegram'a gönderir; ses yokken sessizlik basar."""
     sil = bytes(UNIT)
     nxt = time.monotonic()
-    pend, real, errs = None, False, 0
+    pend, real, errs, stuck = None, False, 0, 0
     while CHAT["on"]:
         if pend is None:
             out = CHAT["out"]
@@ -1410,16 +1409,22 @@ async def g_play():
                 r = CHAT["calls"].send_frame(DB["target"], Device.MICROPHONE,
                                              audioop.tostereo(mono, 2, 1, 1))
                 if inspect.isawaitable(r):
-                    await r
+                    await asyncio.wait_for(r, 2)
             else:
                 if CHAT["fd"] is None:
                     raise BlockingIOError
                 os.write(CHAT["fd"], pend)
             if real:
                 CHAT["stat"]["wout"] += len(pend)
-            pend, errs = None, 0
+            pend, errs, stuck = None, 0, 0
         except BlockingIOError:
             CHAT["stat"]["blk"] += 1
+            stuck += 1
+            if stuck >= 500:  # ~5 sn ses gitmedi: tamponu boşalt (bot sağır kalmasın), çıkışı yeniden kur
+                pend, stuck = None, 0
+                CHAT["out"].clear()
+                CHAT["ended"] = time.time()
+                log("Uyarı", "ses çıkışı tıkandı, yeniden kuruluyor")
         except asyncio.CancelledError:
             raise
         except Exception as e:
