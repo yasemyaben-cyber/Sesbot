@@ -925,15 +925,35 @@ async def handle_tools(sess, calls):
 
 
 def check_leave(text):
-    """Yönetici 'sesten çık' derse bot cevabını verip sesli sohbetten ayrılır."""
-    if CHAT.get("leave") or not _cur_admin():
+    """'Sesten çık' denince konuşanın kimliği o anda doğrulanır; sadece yönetici botu çıkarabilir."""
+    if CHAT.get("leave") or CHAT.get("leave_chk"):
         return
-    if LEAVE_RE.search(re.sub(r"[^\w\s]", " ", _norm(text))):
+    if not LEAVE_RE.search(re.sub(r"[^\w\s]", " ", _norm(text))):
+        return
+    CHAT["leave_chk"] = True  # bu tur için bir kez doğrula
+    asyncio.ensure_future(_verify_leave(CHAT.get("ssrc") or CHAT.get("last_ssrc")))
+
+
+async def _verify_leave(ssrc):
+    try:
+        uid = None
+        if ssrc is not None:
+            c = CHAT["ids"].get(ssrc)
+            if c and c[1] is None:
+                CHAT["ids"].pop(ssrc, None)  # önceki çözümleme başarısızdı: yeniden dene
+            _, uid = await resolve(ssrc)
+        if uid != ADMIN_ID:
+            log("Komut", "çıkış isteği yönetici olmayan birinden geldi, yok sayıldı")
+            return
+        if CHAT.get("leave") or not CHAT["on"]:
+            return
         CHAT["leave"] = time.time()
         CHAT["drop_audio"], CHAT["drop_t"] = True, time.time()  # modelin cevabı çalınmasın
         CHAT["out"].clear()
         log("Komut", "yönetici sesten çıkmasını istedi")
         asyncio.ensure_future(_leave_soon(silent=True))
+    except Exception as e:
+        log("Hata", f"çıkış doğrulama: {type(e).__name__}: {e}"[:200])
 
 
 async def _leave_soon(silent=False):
@@ -1025,6 +1045,7 @@ async def g_recv(sess):
             if getattr(sc, "turn_complete", False) or getattr(sc, "interrupted", False):
                 CHAT["turn_audio"] = False
                 CHAT["drop_audio"] = False
+                CHAT["leave_chk"] = False
                 CHAT["tc_t"] = time.time()
                 CHAT["mute_until"] = time.time() + MUTE_TAIL
                 if heard:
@@ -1032,6 +1053,20 @@ async def g_recv(sess):
                 if said:
                     log("Cevap", "".join(said).strip())
                 heard, said = [], []
+
+
+async def _greet(sess):
+    """Sese ilk katılınca herkese selam verir."""
+    try:
+        await asyncio.sleep(2.0)  # çıkış sesi hazır olsun
+        await sess.send_realtime_input(
+            text="Sesli sohbete az önce katıldın. Herkese tatlı, sıcak ve sempatik bir dille, "
+                 "kendini kısaca tanıtarak selam ver. En fazla iki cümle.")
+        log("Bilgi", "açılış selamı gönderildi")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log("Uyarı", f"açılış selamı olmadı: {type(e).__name__}: {e}"[:200])
 
 
 async def g_session():
@@ -1045,6 +1080,9 @@ async def g_session():
                 log("Gemini", "bağlandı")
                 CHAT["sess"] = sess
                 tasks = [asyncio.ensure_future(g_send(sess)), asyncio.ensure_future(g_recv(sess))]
+                if not CHAT.get("greeted"):
+                    CHAT["greeted"] = True
+                    asyncio.ensure_future(_greet(sess))  # ayrı görev: bitince oturumu kapatmasın
                 try:
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for t in done:
@@ -1317,7 +1355,7 @@ async def begin_chat(voice=None, persona=None):
                 persona=(persona or DEFAULT_PERSONA)[:3000],
                 log=[], stat={"n": 0, "rms": 0, "len": 0, "gin": 0, "wout": 0, "blk": 0}, upd={}, ch=REC_CH, chk=False,
                 inq=asyncio.Queue(), out=bytearray(), last_audio=0.0, handle=None,
-                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, tools=True, think=GEMINI_THINK_OFF, last_ssrc=None, roster={}, roster_t=0.0, roster_names=None, roster_lock=asyncio.Lock(), leave=0.0, admin_t=0.0, tc_t=0.0, drop_audio=False,
+                ssrc=None, ssrc_t=0.0, rs=None, aff=GEMINI_AFFECTIVE, ended=0.0, fd=None, rs_out=None, noint=GEMINI_NO_INT, ids={}, resolving={}, gcall=None, tools=True, think=GEMINI_THINK_OFF, last_ssrc=None, roster={}, roster_t=0.0, roster_names=None, roster_lock=asyncio.Lock(), leave=0.0, leave_chk=False, greeted=False, admin_t=0.0, tc_t=0.0, drop_audio=False,
                 sess=None, names_ok=True, turn_audio=False, mute_until=0.0,
                 raw=bool(EXT_OK and hasattr(PyTgCalls, "send_frame")),
                 gc=genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1alpha"}))
