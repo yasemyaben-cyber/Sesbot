@@ -3,3 +3,4 @@ tgcrypto
 py-tgcalls
 aiohttp
 google-genai
+yt-dlp
