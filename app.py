@@ -915,10 +915,10 @@ def _cur_admin():
 def _find_audio(q, video=False):
     """yt-dlp ile şarkıyı arar, çalınabilir ses adresini döndürür (YouTube, olmazsa SoundCloud)."""
     import yt_dlp
-    last = None
+    last, errors = None, []
     for pre in ("ytsearch1:", "scsearch1:"):
         try:
-            opts = {"quiet": True, "no_warnings": True, "format": ("best[height<=480][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]" if video else "bestaudio/best"), "noplaylist": True,
+            opts = {"quiet": True, "no_warnings": True, "format": ("best[height<=480][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]" if video and pre == "ytsearch1:" else "bestaudio/best"), "noplaylist": True,
                     "socket_timeout": 10}
             ck = os.environ.get("YT_COOKIES")
             if ck and os.path.exists(ck):
@@ -930,7 +930,8 @@ def _find_audio(q, video=False):
                 return {"url": e["url"], "source": "YouTube" if pre == "ytsearch1:" else "SoundCloud", "yt_error": str(last or "")[:200], "title": e.get("title") or q, "headers": e.get("http_headers") or {}, "duration": e.get("duration")}
         except Exception as ex:
             last = ex
-    raise Exception(f"bulunamadı: {last}"[:200])
+            errors.append(("YouTube: " if pre == "ytsearch1:" else "SoundCloud: ") + str(ex)[:220])
+    raise Exception(" | ".join(errors) or "sonuç yok")
 
 
 def _music_stop():
@@ -1036,9 +1037,11 @@ async def _music_start(q, video=False):
     try:
         info = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, _find_audio, q, video), 25)
     except Exception as e:
-        log("Müzik", f"'{q}' bulunamadı: {type(e).__name__}: {e}"[:200])
+        log("Müzik", f"'{q}' bulunamadı: {e}"[:520])
         return {"izin": True, "bulundu": False, "cevap": "Bu şarkıyı bulamadım."}
     log("Müzik", f"çalınıyor: {info['title']}"[:150])
+    if video and info.get("source") != "YouTube":
+        video = False  # SoundCloud'da klip yok: sadece ses
     key = _video_key() if video else None
     if video and not key:
         log("Uyarı", "klip için panele ikinci bir hesap ekle; şimdilik sadece ses çalınıyor")
