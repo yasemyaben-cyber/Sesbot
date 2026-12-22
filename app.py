@@ -126,7 +126,6 @@ NAME_RULE_ADMIN = re.sub(r"Sesli sohbetten çıkmak senin kararın DEĞİL\..*?k
                          "Şu an seni sadece yöneticin dinliyor. Senden sesten çıkmanı isterse sadece 'Tamam efendim, çıkıyorum.' de; "
                          "gerisini sistem halleder. ", NAME_RULE, flags=re.S)
 
-                         "gerisini sistem halleder. ", NAME_RULE, flags=re.S)
 MUTE_TAIL = float(os.environ.get("MUTE_TAIL", 0.4))             # bot sustuktan sonra bu kadar daha dinleme
 SPK_HOLD = float(os.environ.get("SPK_HOLD", 1.2))               # konuşan kişi bu kadar susmadan başkasına geçme
 BARGE_MIN = float(os.environ.get("BARGE_MIN", 0.5))            # ... bu kadar süre sürerse bot susar
