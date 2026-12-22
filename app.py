@@ -1914,59 +1914,103 @@ async def ctl(request):
     if not keys:
         raise Exception("Şu an çalan yok")
     t = DB["target"]
-    first_err = None
-    for k in keys:
+
+    async def do_one(k):
         pc = ACC[k]["calls"]
-        try:
-            if action == "pause":
-                await pc.pause(t)
-            elif action == "resume":
-                await pc.resume(t)
-            else:
-                await pc.leave_call(t)
-        except Exception as e:
-            first_err = first_err or e
+        if action == "pause":
+            await pc.pause(t)
+        elif action == "resume":
+            await pc.resume(t)
+        else:
+            await pc.leave_call(t)
+
+    # hepsi aynı anda: tek tek beklemek yerine paralel tetikle (çıkışta da hızlı)
+    results = await asyncio.gather(*(do_one(k) for k in keys), return_exceptions=True)
+    errs = [r for r in results if isinstance(r, Exception)]
     if action not in ("pause", "resume"):
         STATE["playing"] = None
         STATE["all"] = []
-    elif first_err and len(keys) == 1:
-        raise first_err
+    elif errs and len(keys) == 1:
+        raise errs[0]
 
 
 HTML = r"""<!doctype html><html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f1115"><title>Sesli Panel</title>
 <style>
-:root{--bg:#f3f4f8;--card:#fff;--tx:#14161a;--mu:#6b7280;--ac:#4f7cff;--ac2:#7b5cff;--bd:#e4e6ec;--in:#f3f4f8;--ok:#1f9d55;--er:#d93a3a}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--tx:#eceef2;--mu:#8b93a1;--bd:#262a33;--in:#0f1115}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,sans-serif;padding-bottom:90px}
-header{padding:14px 14px 6px;padding-top:max(14px,env(safe-area-inset-top))}
-h1{margin:0 0 8px;font-size:20px}
-.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{background:var(--card);border:1px solid var(--bd);border-radius:20px;padding:4px 10px;font-size:12px;color:var(--mu)}
-.chip b{color:var(--tx);font-weight:600}.on{color:var(--ok)!important}
-main{padding:8px 14px}.tab{display:none}.tab.act{display:block}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:14px;margin-bottom:12px}
-.card h2{margin:0 0 10px;font-size:16px}.hint{color:var(--mu);font-size:13px;margin:6px 0}
-input,select,textarea{width:100%;padding:12px;border-radius:12px;border:1px solid var(--bd);background:var(--in);color:var(--tx);font:inherit;margin:4px 0}
-label.f{display:block;color:var(--mu);font-size:12px;margin-top:8px}
-button{font:inherit;border:0;border-radius:12px;padding:12px 14px;cursor:pointer;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;width:100%;margin:4px 0;font-weight:600}
-button.g{background:var(--in);color:var(--tx);border:1px solid var(--bd)}button.r{background:var(--er)}
-.row{display:flex;gap:8px}.row>*{flex:1}
-.seg{display:flex;background:var(--in);border:1px solid var(--bd);border-radius:12px;padding:3px;margin:6px 0}
-.seg button{background:none;color:var(--mu);margin:0;padding:9px}.seg button.sel{background:var(--card);color:var(--tx);box-shadow:0 1px 3px #0002}
-.drop{display:block;border:2px dashed var(--bd);border-radius:14px;padding:22px;text-align:center;color:var(--mu);cursor:pointer;margin:6px 0}
-.drop input{display:none}.drop b{display:block;color:var(--tx);margin-top:4px;word-break:break-all}
-.bar{height:6px;background:var(--in);border-radius:6px;overflow:hidden;margin-top:8px;display:none}.bar i{display:block;height:100%;width:0;background:var(--ac)}
-.acc{display:flex;align-items:center;gap:12px;padding:12px;cursor:pointer}
-.av{width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex:none}
-.acc .n{font-weight:600}.acc .s{font-size:13px;color:var(--mu)}.badge{margin-left:auto;font-size:11px;background:var(--ok);color:#fff;padding:3px 8px;border-radius:10px}
-.empty{text-align:center;color:var(--mu);padding:30px 10px}
-.steps{display:flex;gap:6px;margin-bottom:10px}.steps i{flex:1;height:4px;border-radius:4px;background:var(--bd)}.steps i.d{background:var(--ac)}
-nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--bd);padding-bottom:env(safe-area-inset-bottom)}
-nav a{flex:1;text-align:center;padding:9px 0 8px;color:var(--mu);font-size:11px;cursor:pointer}nav a span{display:block;font-size:20px}nav a.act{color:var(--ac);font-weight:700}
-#toast{position:fixed;left:14px;right:14px;top:14px;padding:12px;border-radius:12px;color:#fff;z-index:20;display:none;text-align:center}
-#toast.show{display:block}#toast.ok{background:var(--ok)}#toast.er{background:var(--er)}
-#top{position:fixed;top:0;left:0;height:3px;width:0;background:var(--ac);z-index:30;transition:width .3s}body.busy #top{width:70%}
+:root{--bg:#eef0f7;--bg2:#e4e8f5;--card:#ffffff;--card2:#fafbff;--tx:#12141c;--mu:#6b7080;--mu2:#9499a8;
+ --ac:#5b6cff;--ac2:#9b5cff;--bd:#e3e6f0;--in:#f3f5fb;--ok:#18a558;--ok2:#0d7f42;--er:#ef4444;--er2:#c62828;
+ --sh:0 1px 2px rgba(20,22,35,.04),0 8px 24px rgba(20,22,35,.06);--shlg:0 10px 30px rgba(20,22,35,.12)}
+@media(prefers-color-scheme:dark){:root{--bg:#0a0b10;--bg2:#101219;--card:#161923;--card2:#1c1f2b;--tx:#f1f2f6;--mu:#9196a8;--mu2:#6b7085;
+ --bd:#262a38;--in:#0f1118;--sh:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.35);--shlg:0 14px 36px rgba(0,0,0,.5)}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:radial-gradient(1200px 600px at 50% -10%,var(--bg2),var(--bg) 60%);color:var(--tx);
+ font:15px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;padding-bottom:104px;min-height:100vh;
+ -webkit-font-smoothing:antialiased}
+header{padding:16px 16px 10px;padding-top:max(16px,env(safe-area-inset-top));position:sticky;top:0;z-index:15;
+ background:linear-gradient(var(--bg) 70%,transparent);backdrop-filter:blur(14px)}
+h1{margin:0 0 10px;font-size:21px;font-weight:800;letter-spacing:-.02em;
+ background:linear-gradient(135deg,var(--tx),var(--mu));-webkit-background-clip:text;background-clip:text}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{background:var(--card);border:1px solid var(--bd);box-shadow:var(--sh);border-radius:999px;padding:6px 12px;
+ font-size:12.5px;color:var(--mu);display:inline-flex;align-items:center;gap:4px;transition:color .2s}
+.chip b{color:var(--tx);font-weight:700}.on{color:var(--ok)!important}
+main{padding:10px 14px 4px;max-width:560px;margin:0 auto}
+.tab{display:none;animation:fade .25s ease}.tab.act{display:block}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.card{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--bd);border-radius:20px;
+ padding:16px;margin-bottom:14px;box-shadow:var(--sh)}
+.card h2{margin:0 0 12px;font-size:15.5px;font-weight:700;display:flex;align-items:center;gap:8px;letter-spacing:-.01em}
+.hint{color:var(--mu);font-size:12.5px;line-height:1.5;margin:7px 0}
+input,select,textarea{width:100%;padding:13px 14px;border-radius:13px;border:1.5px solid var(--bd);background:var(--in);
+ color:var(--tx);font:inherit;margin:4px 0;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 4px rgba(91,108,255,.14)}
+input::placeholder,textarea::placeholder{color:var(--mu2)}
+label.f{display:block;color:var(--mu);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;margin-top:10px}
+button{font:inherit;border:0;border-radius:13px;padding:13px 14px;cursor:pointer;
+ background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;width:100%;margin:4px 0;font-weight:700;
+ box-shadow:0 6px 16px rgba(91,108,255,.3);transition:transform .08s,box-shadow .15s,opacity .15s}
+button:active{transform:scale(.98);box-shadow:0 2px 8px rgba(91,108,255,.25)}
+button.g{background:var(--in);color:var(--tx);border:1.5px solid var(--bd);box-shadow:none}
+button.g:active{background:var(--bd)}
+button.r{background:linear-gradient(135deg,var(--er),var(--er2));box-shadow:0 6px 16px rgba(239,68,68,.3)}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1}.row>.hint{flex:1.4}
+.seg{display:flex;background:var(--in);border:1.5px solid var(--bd);border-radius:13px;padding:4px;margin:6px 0}
+.seg button{background:none;color:var(--mu);margin:0;padding:10px;font-weight:600;box-shadow:none}
+.seg button.sel{background:var(--card);color:var(--tx);box-shadow:var(--sh)}
+.drop{display:block;border:2px dashed var(--bd);border-radius:16px;padding:26px 16px;text-align:center;color:var(--mu);
+ cursor:pointer;margin:6px 0;transition:border-color .15s,background .15s;background:var(--in)}
+.drop:active{border-color:var(--ac);background:rgba(91,108,255,.06)}
+.drop input{display:none}.drop b{display:block;color:var(--tx);margin-top:6px;word-break:break-all;font-weight:700}
+.bar{height:7px;background:var(--in);border-radius:7px;overflow:hidden;margin-top:10px;display:none}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--ac),var(--ac2));transition:width .2s}
+.acc{display:flex;align-items:center;gap:12px;padding:13px;cursor:pointer;border-radius:14px;transition:background .15s}
+.acc:active{background:var(--in)}
+.av{width:46px;height:46px;border-radius:50%;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;
+ display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;flex:none;box-shadow:var(--sh)}
+.acc .n{font-weight:700}.acc .s{font-size:12.5px;color:var(--mu)}
+.badge{margin-left:auto;font-size:11px;font-weight:700;background:linear-gradient(135deg,var(--ok),var(--ok2));
+ color:#fff;padding:4px 10px;border-radius:10px;flex:none}
+.empty{text-align:center;color:var(--mu);padding:36px 14px}
+.steps{display:flex;gap:6px;margin-bottom:12px}.steps i{flex:1;height:5px;border-radius:5px;background:var(--bd);transition:background .2s}
+.steps i.d{background:linear-gradient(90deg,var(--ac),var(--ac2))}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);
+ border-top:1px solid var(--bd);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 20px rgba(20,22,35,.06);
+ backdrop-filter:blur(16px);z-index:15}
+nav a{flex:1;text-align:center;padding:10px 0 8px;color:var(--mu2);font-size:10.5px;font-weight:600;cursor:pointer;
+ transition:color .15s;position:relative}
+nav a span{display:block;font-size:21px;margin-bottom:2px;transition:transform .15s}
+nav a.act{color:var(--ac);font-weight:800}nav a.act span{transform:translateY(-1px) scale(1.08)}
+#toast{position:fixed;left:14px;right:14px;top:max(14px,env(safe-area-inset-top));padding:13px 16px;border-radius:14px;
+ color:#fff;z-index:30;display:none;text-align:center;font-weight:600;box-shadow:var(--shlg);
+ animation:drop .25s cubic-bezier(.2,.8,.2,1)}
+@keyframes drop{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:none}}
+#toast.show{display:block}
+#toast.ok{background:linear-gradient(135deg,var(--ok),var(--ok2))}
+#toast.er{background:linear-gradient(135deg,var(--er),var(--er2))}
+#top{position:fixed;top:0;left:0;height:3px;width:0;background:linear-gradient(90deg,var(--ac),var(--ac2));
+ z-index:40;transition:width .3s}body.busy #top{width:70%}
+::selection{background:rgba(91,108,255,.3)}
 </style></head><body>
 <div id="top"></div><div id="toast"></div>
 <header><h1>🎧 Sesli Panel</h1><div class="chips" id="chips"></div></header>
@@ -2031,10 +2075,10 @@ Sohbette birden çok kişi olabilir. Şu an kimin konuştuğunu sana verilen do�
  </div>
  <div class="card"><h2>🎛 Kontrol</h2>
   <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
-  <div class="row"><input id="joinGap" type="number" min="0" step="0.5" value="0" inputmode="decimal"><span class="hint">sn aralıkla sırayla gir (0 = hepsi aynı anda, paralel)</span></div>
+  <div class="row"><input id="joinGap" type="number" min="0" step="0.5" value="0" inputmode="decimal"><span class="hint">sn aralıkla gir (0 = hepsi aynı anda, hızlı)</span></div>
   <button onclick="joinall()">👥 Tüm hesapları sesli sohbete sok</button>
   <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
-  <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık</button>
+  <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık (hepsi aynı anda)</button>
  </div>
 </section>
 
