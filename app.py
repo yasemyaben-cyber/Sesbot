@@ -550,15 +550,14 @@ async def joinall(request):
         gap = 1.0
     uname = DB.get("target_user")
     ok, errs = 0, []
-    for i, key in enumerate(want):
+
+    async def do_join(key):
         a = ACC[key]
         if key in STATE["all"]:
-            ok += 1
-            continue
+            return "ok"
         if key == STATE["playing"]:  # zaten sesli sohbette
             STATE["all"].append(key)
-            ok += 1
-            continue
+            return "ok"
         try:
             if uname:  # gruba KATILMADAN grubu tanıt (hesap grubu görebilsin)
                 try:
@@ -567,11 +566,27 @@ async def joinall(request):
                     pass
             await a["calls"].play(DB["target"])
             STATE["all"].append(key)
-            ok += 1
+            return "ok"
         except Exception as e:
-            errs.append(f"{key}: {type(e).__name__}: {str(e)[:80]}")
-        if gap and i < len(want) - 1:  # son hesaptan sonra beklemeye gerek yok
-            await asyncio.sleep(gap)
+            return f"{key}: {type(e).__name__}: {str(e)[:80]}"
+
+    if gap:  # aralıklı: sırayla, hesaplar arasında gap saniye bekle
+        for i, key in enumerate(want):
+            r = await do_join(key)
+            if r == "ok":
+                ok += 1
+            else:
+                errs.append(r)
+            if i < len(want) - 1:
+                await asyncio.sleep(gap)
+    else:  # gap=0: hepsi aynı anda, beklemeden
+        results = await asyncio.gather(*(do_join(key) for key in want))
+        for r in results:
+            if r == "ok":
+                ok += 1
+            else:
+                errs.append(r)
+
     if STATE["all"]:
         ck, _ = current()
         STATE["playing"] = ck if ck in STATE["all"] else STATE["all"][0]
@@ -2016,7 +2031,7 @@ Sohbette birden çok kişi olabilir. Şu an kimin konuştuğunu sana verilen do�
  </div>
  <div class="card"><h2>🎛 Kontrol</h2>
   <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
-  <div class="row"><input id="joinGap" type="number" min="0" step="0.5" value="1" inputmode="decimal"><span class="hint">sn aralıkla sırayla gir (0 = hepsi aynı anda)</span></div>
+  <div class="row"><input id="joinGap" type="number" min="0" step="0.5" value="0" inputmode="decimal"><span class="hint">sn aralıkla sırayla gir (0 = hepsi aynı anda, paralel)</span></div>
   <button onclick="joinall()">👥 Tüm hesapları sesli sohbete sok</button>
   <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
   <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık</button>
