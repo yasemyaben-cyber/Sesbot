@@ -506,7 +506,7 @@ async def prepare_video(path):
     out = path + ".360p.mp4"
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path,
-        "-vf", "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24",
+        "-vf", "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24",
         "-c:v", "libx264", "-preset", "veryfast", "-tune", "fastdecode", "-crf", "26",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-b:a", "128k", out,
         stderr=asyncio.subprocess.PIPE)
@@ -545,29 +545,34 @@ async def play_saved(keys, video, gen):
 
 
 async def stream_to(path, video, keys, gen):
-    """Aynı dosyayı seçilen hesaplarda oynatır. Hesaplar tek tek (sırayla) başlatılır,
-    her birinin zaman aşımı vardır: biri takılırsa diğerleri donmaz.
-    Birden fazla hesapta CPU yükü artacağı için kalite otomatik düşürülür."""
+    """Aynı dosyayı seçilen hesapların hepsinde AYNI ANDA açar.
+    Her hesabın zaman aşımı ayrıdır: biri takılırsa diğerleri beklemez."""
+    keys = [k for k in keys if k in ACC]
     n = len(keys)
     aq = AudioQuality.HIGH if n == 1 else getattr(AudioQuality, "MEDIUM", AudioQuality.HIGH)
     vq = VideoQuality.HD_720p if n == 1 else getattr(VideoQuality, "SD_480p", VideoQuality.HD_720p)
     vq = getattr(VideoQuality, "SD_360p", vq)
     uname = DB.get("target_user")
-    oks, errs = [], []
-    for k in keys:
-        a = ACC.get(k)
-        if not a:
-            continue
-        if gen != STATE["gen"]:
-            break
+    ready, go = 0, asyncio.Event()
+
+    async def one(k):
+        nonlocal ready
+        a = ACC[k]
         try:
-            if uname and k not in STATE["all"]:  # gruba katılmadan grubu tanıt
-                try:
-                    await asyncio.wait_for(a["client"].get_chat(uname), 10)
-                except Exception:
-                    pass
-            if video:
-                stream = MediaStream(path, audio_parameters=aq, video_parameters=vq)
+            try:
+                if uname and k not in STATE["all"]:  # gruba katılmadan grubu tanıt
+                    try:
+                        await asyncio.wait_for(a["client"].get_chat(uname), 10)
+                    except Exception:
+                        pass
+            finally:
+                ready += 1
+                if ready == n:
+                    go.set()
+            await go.wait()  # herkes hazır olunca birlikte başla
+            if video:  # REQUIRED: görüntü açılamazsa sessizce sadece sese düşmesin, hata versin
+                stream = MediaStream(path, audio_parameters=aq, video_parameters=vq,
+                                     video_flags=MediaStream.Flags.REQUIRED)
             else:
                 stream = MediaStream(path, audio_parameters=aq,
                                      video_flags=MediaStream.Flags.IGNORE)
@@ -576,15 +581,18 @@ async def stream_to(path, video, keys, gen):
                 await asyncio.wait_for(a["calls"].play(DB["target"], stream), 40)
                 check(gen)
                 mark_playing(keys[0], [k])
-            oks.append(k)
         except Stopped:
-            break
+            return "stop"
         except asyncio.TimeoutError:
-            errs.append(f"{k}: zaman aşımı")
+            return f"{k}: zaman aşımı"
         except Exception as e:
-            errs.append(f"{k}: {type(e).__name__}: {str(e)[:80]}")
-        if n > 1:
-            await asyncio.sleep(0.5)  # ani CPU yükü olmasın
+            return f"{k}: {type(e).__name__}: {str(e)[:80]}"
+
+    results = await asyncio.gather(*(one(k) for k in keys))
+    oks = [k for k, r in zip(keys, results) if r is None]
+    errs = [r for r in results if r not in (None, "stop")]
+    if oks and gen == STATE["gen"]:
+        mark_playing(keys[0], oks)
     return oks, errs
 
 
