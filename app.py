@@ -544,9 +544,13 @@ async def joinall(request):
         raise Exception("Önce hedef grubu seç")
     d = await request.json()
     want = [k for k in (d.get("keys") or []) if k in ACC] or list(ACC)  # seçim yoksa hepsi
+    try:  # hesaplar arası bekleme: panelden elle ayarlanır, 0 = hepsi art arda beklemeden
+        gap = max(0.0, float(d.get("gap", 1)))
+    except (TypeError, ValueError):
+        gap = 1.0
     uname = DB.get("target_user")
     ok, errs = 0, []
-    for key in want:
+    for i, key in enumerate(want):
         a = ACC[key]
         if key in STATE["all"]:
             ok += 1
@@ -566,7 +570,8 @@ async def joinall(request):
             ok += 1
         except Exception as e:
             errs.append(f"{key}: {type(e).__name__}: {str(e)[:80]}")
-        await asyncio.sleep(1)  # flood koruması
+        if gap and i < len(want) - 1:  # son hesaptan sonra beklemeye gerek yok
+            await asyncio.sleep(gap)
     if STATE["all"]:
         ck, _ = current()
         STATE["playing"] = ck if ck in STATE["all"] else STATE["all"][0]
@@ -2011,6 +2016,7 @@ Sohbette birden çok kişi olabilir. Şu an kimin konuştuğunu sana verilen do�
  </div>
  <div class="card"><h2>🎛 Kontrol</h2>
   <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
+  <div class="row"><input id="joinGap" type="number" min="0" step="0.5" value="1" inputmode="decimal"><span class="hint">sn aralıkla sırayla gir (0 = hepsi aynı anda)</span></div>
   <button onclick="joinall()">👥 Tüm hesapları sesli sohbete sok</button>
   <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
   <button class="r" onclick="ctl('stop')">⏹ Bitir ve çık</button>
@@ -2135,7 +2141,7 @@ function play(){
   if(x.status>=400||d.error)toast(d.error||'Hata oluştu',false);else{const bad=d.errors&&d.errors.length;toast('▶️ Oynatılıyor'+(d.total>1?' ('+d.ok+'/'+d.total+' hesap)':'')+(bad?' • '+d.errors[0]:''),!bad);load()}};
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
-async function joinall(){const d=await call('/api/joinall',{keys:selKeys()});if(d){if(d.errors.length)toast('Giren: '+d.joined+'/'+d.total+' • '+d.errors[0],false);else toast('👥 '+d.joined+' hesap sesli sohbette');load()}}
+async function joinall(){const gap=Math.max(0,parseFloat($('joinGap').value)||0);const d=await call('/api/joinall',{keys:selKeys(),gap});if(d){if(d.errors.length)toast('Giren: '+d.joined+'/'+d.total+' • '+d.errors[0],false);else toast('👥 '+d.joined+' hesap sesli sohbette');load()}}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
 function renderChat(){const on=S.chat&&S.chat.on;if(S.chat&&$('adminonly'))$('adminonly').checked=!!S.chat.admin_only;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
