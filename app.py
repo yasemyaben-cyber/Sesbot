@@ -791,8 +791,6 @@ async def loop_start(request):
     d = await request.json()
     keys = [k for k in (d.get("keys") or []) if k in ACC] or list(ACC)
     rounds = min(50, max(1, int(d.get("rounds") or 10)))
-    if not await is_my_group(tgt):
-        raise Exception("Bu sohbette yönetici değilsin, döngü sadece yöneticisi olduğun yerde çalışır")
     gen = await stop_everything()
     if LOOP["task"] and not LOOP["task"].done():
         raise Exception("Döngü zaten çalışıyor")
