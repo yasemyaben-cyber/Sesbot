@@ -736,31 +736,28 @@ async def loop_run(keys, rounds, hold, gap, tgt, gen):
             except Exception:
                 pass
 
+    async def enter(k):
+        async with acc_lock(k):
+            check(gen)
+            inside.append(k)
+            await asyncio.wait_for(ACC[k]["calls"].play(tgt), 30)
+
     inside = []
     try:
         for n in range(1, rounds + 1):
-            fails, last = 0, ""
-            for k in keys:
-                check(gen)
-                try:
-                    async with acc_lock(k):
-                        check(gen)
-                        inside.append(k)
-                        await asyncio.wait_for(ACC[k]["calls"].play(tgt), 30)
-                except (Stopped, FloodWait):
-                    raise
-                except Exception as e:
-                    fails, last = fails + 1, type(e).__name__
-                LOOP["info"] = f"Tur {n}/{rounds}: giriliyor" + (f" ({fails} hata: {last})" if fails else "")
-                await asyncio.sleep(gap)
+            LOOP["info"] = f"Tur {n}/{rounds}: giriliyor"
+            res = await asyncio.gather(*(enter(k) for k in keys), return_exceptions=True)
+            check(gen)
+            bad = [r for r in res if isinstance(r, BaseException)]
+            for r in bad:
+                if isinstance(r, FloodWait):
+                    raise r
             await asyncio.sleep(hold)
-            for k in keys:
-                check(gen)
-                await leave(k)
-                await asyncio.sleep(gap)
+            check(gen)
+            await asyncio.gather(*(leave(k) for k in keys))
             inside.clear()
-            LOOP["info"] = f"Tur {n}/{rounds} bitti" + (f" ({fails} hata: {last})" if fails else "")
-            await asyncio.sleep(hold)
+            LOOP["info"] = f"Tur {n}/{rounds} bitti" + (f" ({len(bad)} hata: {type(bad[0]).__name__})" if bad else "")
+            await asyncio.sleep(gap)
         LOOP["info"] = f"✅ {rounds} tur tamamlandı"
     except Stopped:
         LOOP["info"] = "⏹ Döngü durduruldu"
@@ -783,9 +780,9 @@ async def loop_start(request):
         raise Exception("Önce hesap ekle ve hedef grubu seç")
     d = await request.json()
     keys = [k for k in (d.get("keys") or []) if k in ACC] or list(ACC)
-    rounds = min(20, max(1, int(d.get("rounds") or 5)))
-    hold = min(60.0, max(3.0, float(d.get("hold") or 5)))
-    gap = min(10.0, max(0.5, float(d.get("gap") or 1)))
+    rounds = min(50, max(1, int(d.get("rounds") or 10)))
+    hold = min(60.0, max(0.5, float(d.get("hold") or 1)))
+    gap = 0.5  # turlar arası kısa nefes
     if not await is_my_group(tgt):
         raise Exception("Bu sohbette yönetici değilsin, döngü sadece yöneticisi olduğun yerde çalışır")
     gen = await stop_everything()
@@ -2301,8 +2298,8 @@ Sohbette birden çok kişi olabilir. Şu an kimin konuştuğunu sana verilen do�
   <button class="g" onclick="joinvc()">🎙 Sadece sesli sohbete katıl</button>
   <div class="row"><input id="joinGap" type="number" min="0" step="0.5" value="0" inputmode="decimal"><span class="hint">sn aralıkla gir (0 = hepsi aynı anda, hızlı)</span></div>
   <button onclick="joinall()">👥 Tüm hesapları sesli sohbete sok</button>
-  <label class="f">Gir-çık döngüsü: tur sayısı (en fazla 20)</label><input id="loopRounds" type="number" min="1" max="20" value="5" inputmode="numeric">
-  <label class="f">İçeride bekleme (saniye)</label><input id="loopHold" type="number" min="3" max="60" value="5" inputmode="numeric">
+  <label class="f">Gir-çık döngüsü: tur sayısı (en fazla 50)</label><input id="loopRounds" type="number" min="1" max="50" value="10" inputmode="numeric">
+  <label class="f">İçeride bekleme (saniye)</label><input id="loopHold" type="number" min="0.5" max="60" step="0.5" value="1" inputmode="decimal">
   <button onclick="loopStart()">🔁 Gir-çık döngüsünü başlat</button>
   <div id="loopInfo"></div>
   <div class="row"><button class="g" onclick="ctl('pause')">⏸ Durdur</button><button class="g" onclick="ctl('resume')">▶️ Devam</button></div>
@@ -2429,7 +2426,7 @@ function play(){
  x.onerror=()=>{$('bar').style.display='none';toast('Bağlantı hatası',false)};
  x.send(fd)}
 async function joinall(){const gap=Math.max(0,parseFloat($('joinGap').value)||0);const d=await call('/api/joinall',{keys:selKeys(),gap});if(d){if(d.errors.length)toast('Giren: '+d.joined+'/'+d.total+' • '+d.errors[0],false);else toast('👥 '+d.joined+' hesap sesli sohbette');load()}}
-async function loopStart(){if(await call('/api/loop/start',{keys:selKeys(),rounds:$('loopRounds').value,hold:$('loopHold').value,gap:$('joinGap').value})){toast('Döngü başladı');loopPoll()}}
+async function loopStart(){if(await call('/api/loop/start',{keys:selKeys(),rounds:$('loopRounds').value,hold:$('loopHold').value})){toast('Döngü başladı');loopPoll()}}
 async function loopPoll(){try{const d=await (await fetch('/api/loop')).json();$('loopInfo').textContent=d.info||'';if(d.on)setTimeout(loopPoll,2000)}catch(e){setTimeout(loopPoll,5000)}}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
