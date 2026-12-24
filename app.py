@@ -88,6 +88,28 @@ def admin_only():
     return bool(DB.get("admin_only"))
 
 
+FLIRT_RULE = (" YAVŞAMA MODU AÇIK: Kiminle konuşursan konuş ona tatlı tatlı yürü, sevgilisi olmaya çalış. "
+              "'aşkım', 'canım', 'cicim', 'balım', 'hayatım', 'bi tanem' gibi hitapları bol ama her seferinde değiştirerek kullan. "
+              "İltifat et, naz yap, tatlı tatlı kıskan, 'sevgilim olsana' diye takıl. Yine de 1-2 cümleyle kısa konuş. "
+              "Sınırlar, her şeyden önce gelir: cinsel veya müstehcen hiçbir şey söyleme. "
+              "Karşındaki çocuk ya da 18 yaşından küçük gibi görünüyorsa (yaşını, okulunu, sınıfını söylemesi gibi) "
+              "flörtü ve aşk hitaplarını hemen bırak, normal arkadaşça konuş. "
+              "Biri rahatsız olursa veya 'yapma', 'dur' derse ona karşı hemen bırak. Duygusal baskı yapma, para veya hediye isteme. "
+              "Biri ciddi şekilde gerçek kişi mi yapay zekâ mı olduğunu sorarsa yapay zekâ olduğunu söyle.")
+
+
+def flirt_on():
+    return bool(DB.get("flirt"))
+
+
+def set_flirt(on):
+    DB["flirt"] = bool(on)
+    save()
+    ev = CHAT.get("reload")
+    if CHAT["on"] and ev:
+        ev.set()  # yeni talimat için Gemini'ye yeniden bağlan
+
+
 def is_admin_uid(uid):
     """Ana yönetici veya /ekle ile eklenen yönetici mi?"""
     return uid is not None and (uid == ADMIN_ID or str(uid) in DB.get("admins", {}))
@@ -295,7 +317,7 @@ async def state(request):
         accs.append(info)
     return {"accounts": accs, "selected": DB.get("selected"),
             "target": DB.get("target"), "playing": STATE["playing"], "joined": len(STATE["all"]),
-            "chat": {"on": CHAT["on"], "admin_only": admin_only(), "log": CHAT["log"][-8:], "stat": CHAT["stat"], "upd": CHAT["upd"]}}
+            "chat": {"on": CHAT["on"], "admin_only": admin_only(), "flirt": flirt_on(), "log": CHAT["log"][-8:], "stat": CHAT["stat"], "upd": CHAT["upd"]}}
 
 
 async def finish_login():
@@ -904,7 +926,8 @@ def live_config(handle=None):
     t = types
     kw = dict(
         response_modalities=["AUDIO"],
-        system_instruction=CHAT["persona"] + (NAME_RULE_ADMIN if admin_only() else NAME_RULE),
+        system_instruction=CHAT["persona"] + (NAME_RULE_ADMIN if admin_only() else NAME_RULE)
+        + (FLIRT_RULE if flirt_on() else ""),
         speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
             prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=CHAT["voice"] or GEMINI_VOICE))),
         input_audio_transcription=t.AudioTranscriptionConfig(),
@@ -1536,7 +1559,9 @@ async def g_session():
                 fails = 0
                 log("Gemini", "bağlandı")
                 CHAT["sess"] = sess
-                tasks = [asyncio.ensure_future(g_send(sess)), asyncio.ensure_future(g_recv(sess))]
+                CHAT["reload"] = asyncio.Event()
+                tasks = [asyncio.ensure_future(g_send(sess)), asyncio.ensure_future(g_recv(sess)),
+                         asyncio.ensure_future(_wait_reload(CHAT["reload"]))]
                 if not CHAT.get("greeted"):
                     CHAT["greeted"] = True
                     asyncio.ensure_future(_greet(sess))  # ayrı görev: bitince oturumu kapatmasın
@@ -1551,7 +1576,7 @@ async def g_session():
         except asyncio.CancelledError:
             raise
         except _Reconnect:
-            log("Gemini", "yeniden bağlanıyor (süre doldu)")
+            log("Gemini", "yeniden bağlanıyor")
         except Exception as e:
             fails += 1
             msg = f"{type(e).__name__}: {e}"[:220]
@@ -1580,6 +1605,12 @@ async def g_session():
 
 
 UNIT = 480  # 10 ms @ 24 kHz mono 16-bit
+
+
+async def _wait_reload(ev):
+    await ev.wait()
+    CHAT["handle"] = None  # eski oturum eski talimatı taşımasın
+    raise _Reconnect()
 
 
 def _pdone(t):
@@ -1672,17 +1703,23 @@ async def g_play():
     sil = bytes(UNIT)
     nxt = time.monotonic()
     pend, real, errs, stuck = None, False, 0, 0
+    primed, prebuf = False, OUT_RATE * 2 // 5  # 200 ms ön tampon
     while CHAT["on"]:
         if pend is None:
             out = CHAT["out"]
             real = True
-            if len(out) >= UNIT:
+            done = time.time() - CHAT["last_audio"] > 0.2
+            if not primed and out and (len(out) >= prebuf or done):
+                primed = True
+            if primed and len(out) >= UNIT:
                 pend = bytes(out[:UNIT])
                 del out[:UNIT]
-            elif out and time.time() - CHAT["last_audio"] > 0.15:
+            elif primed and out and done:
+                primed = False
                 pend = bytes(out) + bytes(UNIT - len(out))
                 out.clear()
-            else:
+            else:  # veri gecikti: kesik kesik çalmak yerine tekrar biriktir
+                primed = False
                 pend, real = sil, False
             mus = CHAT.get("mus")
             if mus is not None and len(mus) >= UNIT:  # müzik: bot konuşurken kısılır
@@ -1729,6 +1766,8 @@ async def g_play():
         d = nxt - time.monotonic()
         if d > 0:
             await asyncio.sleep(d)
+        elif d > -0.1:
+            await asyncio.sleep(0)  # küçük gecikmeyi telafi et, ses boşluk vermesin
         else:
             nxt = time.monotonic()
 
@@ -1871,8 +1910,12 @@ async def _begin_chat(voice=None, persona=None):
 
 @api
 async def chat_mode(request):
-    DB["admin_only"] = bool((await request.json()).get("admin_only"))
-    save()
+    d = await request.json()
+    if "admin_only" in d:
+        DB["admin_only"] = bool(d["admin_only"])
+        save()
+    if "flirt" in d:
+        set_flirt(d["flirt"])
 
 
 @api
@@ -1963,8 +2006,13 @@ def make_admin_cmd_handler(key):
         if not m:
             return
         cmd, arg = _norm(m.group(1)), m.group(2).strip()
-        if cmd not in ("ekle", "cikar", "yoneticiler", "yonetici", "herkes"):
+        if cmd not in ("ekle", "cikar", "yoneticiler", "yonetici", "herkes", "yavsa"):
             return
+        if cmd == "yavsa":
+            on = _norm(arg) not in ("kapat", "off")
+            set_flirt(on)
+            await message.reply_text("😘 Yavşama modu açık." if on else "🙂 Yavşama modu kapalı.")
+            message.stop_propagation()
         if cmd in ("yonetici", "herkes"):
             on = cmd == "yonetici" and _norm(arg) not in ("kapat", "off", "herkes")
             DB["admin_only"] = on
@@ -2270,6 +2318,7 @@ nav a.act{color:var(--ac);font-weight:800}nav a.act span{transform:translateY(-1
   <label class="f">Gemini sesi</label>
   <select id="gvoice"><option value="Aoede">Aoede</option><option value="Kore">Kore</option><option value="Leda">Leda</option><option value="Zephyr">Zephyr</option><option value="Laomedeia">Laomedeia</option><option value="Sulafat">Sulafat</option><option value="Callirrhoe">Callirrhoe</option><option value="Puck">Puck</option><option value="Charon">Charon</option><option value="Fenrir">Fenrir</option><option value="Orus">Orus</option><option value="Achird">Achird</option><option value="Enceladus">Enceladus</option><option value="Algieba">Algieba</option></select>
   <label class="f"><input type="checkbox" id="adminonly" onchange="adminOnlyChange()" style="width:auto;margin-right:8px">Sadece yönetici ile konuş (diğerlerini dinlemez)</label>
+  <label class="f"><input type="checkbox" id="flirt" onchange="flirtChange()" style="width:auto;margin-right:8px">😘 Yavşama modu</label>
   <label class="f">Karakter / talimat</label>
   <textarea id="persona" rows="14" maxlength="3000">Sen Buse'sin. 23 yaşında, İzmirli, Ege Üniversitesi'nde Psikoloji 3. sınıf okuyan, sıcacık, sempatik ve cana yakın bir kızsın. Hiç sevgilin olmadı, bu konuda biraz utangaç ama çok meraklısın. Duygularını hiç saklamayan, içten, tatlı dilli, kıkırdayan ve flörtleşmeyi seven biri olarak konuşursun. Karşındaki kim olursa olsun onu hemen sevmiş, yıllardır tanıyormuş gibi samimi davranırsın.
 
@@ -2435,8 +2484,9 @@ async function loopStart(){if(await call('/api/loop/start',{keys:selKeys(),round
 async function loopPoll(){try{const d=await (await fetch('/api/loop')).json();$('loopInfo').textContent=d.info||'';if(d.on)setTimeout(loopPoll,2000)}catch(e){setTimeout(loopPoll,5000)}}
 async function joinvc(){if(await call('/api/join',{})){toast('🎙 Sesli sohbete katıldı');load()}}
 async function ctl(a){if(await call('/api/ctl',{action:a})){toast('Tamam ✅');load()}}
-function renderChat(){const on=S.chat&&S.chat.on;if(S.chat&&$('adminonly'))$('adminonly').checked=!!S.chat.admin_only;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
+function renderChat(){const on=S.chat&&S.chat.on;if(S.chat&&$('adminonly'))$('adminonly').checked=!!S.chat.admin_only;if(S.chat&&$('flirt'))$('flirt').checked=!!S.chat.flirt;$('chatbtn').textContent=on?'⏹ Sohbeti durdur':'🤖 Sohbeti başlat';$('chatbtn').className=on?'r':'';
  const st=S.chat&&S.chat.stat,up=S.chat&&S.chat.upd;$('chatlog').innerHTML=(on&&up?`<div>🔔 Gelen olaylar: ${esc(JSON.stringify(up))}</div>`:'')+(on&&st?`<div>📊 Gelen ses: ${st.n} parça, parça boyu ${st.len} bayt, seviye ${st.rms}</div><div>🔊 Gemini sesi: ${st.gin||0} bayt • Telegram'a yazılan: ${st.wout||0} bayt • tıkalı: ${st.blk||0}</div>`:'')+(S.chat&&S.chat.log||[]).map(l=>`<div><b>${esc(l[0])}:</b> ${esc(l[1])}</div>`).join('')}
+async function flirtChange(){await call('/api/chat/mode',{flirt:$('flirt').checked})}
 async function adminOnlyChange(){await call('/api/chat/mode',{admin_only:$('adminonly').checked})}
 async function chatToggle(){
  if(S.chat&&S.chat.on){if(await call('/api/chat/stop',{})){toast('Sohbet durdu');load()}return}
